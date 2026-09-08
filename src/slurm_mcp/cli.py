@@ -123,6 +123,51 @@ def _cmd_serve(a):
     serve_main(argv)
 
 
+def _open_store():
+    """The ledger the running server uses (``~/.slurm-mcp/state.db``); imported late to keep startup cheap."""
+    from .server import state_db_path
+    from .store import Store
+
+    return Store(state_db_path())
+
+
+def _cmd_monitor_status(a):
+    """Who owns the Monitor lease, and how long ago they said so."""
+    import time
+
+    store = _open_store()
+    try:
+        row = store.read_sync(lambda c: store.lease_get(c))
+        if row is None:
+            print("no monitor lease: no slurm-mcp server is running against this ledger")
+            return
+        age = time.time() - float(row["renewed_local"])
+        alive = store._holder_alive(row)
+        liveness = {True: "alive", False: "DEAD", None: "on another host, cannot be checked"}[alive]
+        print(f"lease held by pid {row['owner_pid']} on {row['owner_host']} (token {row['token']}), "
+              f"renewed {age:.0f}s ago, holder {liveness}")
+        if alive is False or age > 300:
+            print("that holder is not monitoring anything; take it with: slurm-mcp monitor takeover --force")
+    finally:
+        store.close()
+
+
+def _cmd_monitor_takeover(a):
+    """Take the Monitor lease from a holder this process cannot prove is gone (design section 5.8, humans only)."""
+    store = _open_store()
+    try:
+        before = store.read_sync(lambda c: store.lease_get(c))
+        info = store.write_sync(lambda c: store.lease_acquire(c, force=a.force))
+        if not info.acquired:
+            held_by = before["owner_pid"] if before else "?"
+            sys.exit(f"lease still held by pid {held_by} ({info.reason}); "
+                     f"stop that process, or repeat with --force to take it anyway")
+        print(f"lease taken (token {info.token}, {info.reason}); the holder's next write fails with LeaseLost")
+        print("restart the slurm-mcp server so its Monitor starts on the new token")
+    finally:
+        store.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="slurm-mcp", description="SLURM-over-SSH MCP server and helper CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -167,6 +212,13 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--quote", action="store_true", help="shell-quote each argument instead of joining raw")
     e.add_argument("cmd", nargs=argparse.REMAINDER)
     e.set_defaults(fn=_cmd_exec)
+
+    m = sub.add_parser("monitor", help="inspect or take the Monitor lease").add_subparsers(dest="sub", required=True)
+    m.add_parser("status", help="who owns the Monitor lease").set_defaults(fn=_cmd_monitor_status)
+    to = m.add_parser("takeover", help="take the lease from a holder that is gone (--force even if it is alive)")
+    to.add_argument("--force", action="store_true",
+                    help="take the lease even from a live holder; that process stops monitoring on its next write")
+    to.set_defaults(fn=_cmd_monitor_takeover)
 
     sv = sub.add_parser("serve", help="run the MCP server on stdio")
     sv.add_argument("--fake", action="store_true",

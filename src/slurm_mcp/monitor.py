@@ -56,6 +56,9 @@ UNREACHABLE_AFTER_FAILURES = 3
 BACKOFF_MIN_S = 30.0
 BACKOFF_MAX_S = 300.0
 CLOCK_JUMP_S = 120.0
+SUPERVISE_S = 15.0                     # section 5.2: how often the supervisor checks that every loop still runs
+STALL_GRACE_S = 120.0                  # a loop is "stalled" this long after the tick it owed
+RECLAIM_MIN_S = 30.0                   # do not retry a refused lease takeover more often than this
 ATTEMPT_YOUNG_S = 120                  # step 3: dbd/ctld lag window
 STALE_TICKS_LOST = 3                   # step 3: scontrol probe / LOST
 COMPLETING_MAX_TICKS = 2               # step 2: terminal name in squeue waits <= 2 ticks for sacct
@@ -638,6 +641,20 @@ class TickReport:
     actions: int = 0
 
 
+@dataclass
+class ReconcileReport:
+    """What an on-demand reconcile (``job_status``/``job_control``/``list_jobs``) achieved.
+
+    ``fresh`` = the ledger was already younger than ``max_age_s``; ``ticked`` = a tick ran now. ``ok`` is False
+    only when neither holds, and then ``why`` says what stands in the way in the words the tool shows the user.
+    """
+
+    ok: bool
+    ticked: bool = False
+    fresh: bool = False
+    why: str | None = None
+
+
 def rc_path_for(out_path: str) -> str:
     """``cmds/002.out`` -> ``cmds/002.rc`` (the agent's rc file next to the command's output, section 7.3)."""
     return re.sub(r"\.out$", ".rc", out_path) if out_path.endswith(".out") else out_path + ".rc"
@@ -682,6 +699,10 @@ class Monitor:
         self.stats: dict[str, dict[str, int]] = {}
         self.running = False
         self.stopped_reason: str | None = None
+        self._supervisor: asyncio.Task[Any] | None = None
+        self.due: dict[str, float] = {}                # local wall time each loop owes its next tick by
+        self.restarts_of_loop: dict[str, int] = {}     # how often the supervisor revived a dead loop
+        self._last_reclaim = 0.0                       # local wall time of the last lease-takeover attempt
 
     # -- component protocol --------------------------------------------------------------------------------
 
@@ -702,12 +723,25 @@ class Monitor:
             self.first_tick[name] = self.startup_sweep
             self._kicks.setdefault(name, asyncio.Event())
             self._locks.setdefault(name, asyncio.Lock())
-            self._tasks[name] = asyncio.create_task(self._loop(name), name=f"slurm-mcp-monitor-{name}")
+            self._spawn(name)
+        self._supervisor = asyncio.create_task(self._supervise(), name="slurm-mcp-monitor-supervisor")
+
+    def _spawn(self, cluster: str) -> None:
+        self.due[cluster] = time.time() + STALL_GRACE_S
+        self._tasks[cluster] = asyncio.create_task(self._loop(cluster), name=f"slurm-mcp-monitor-{cluster}")
 
     async def stop(self) -> None:
         self.running = False
         tasks = list(self._tasks.values())
         self._tasks.clear()
+        self.due.clear()
+        sup, self._supervisor = self._supervisor, None
+        if sup is not None and sup is not asyncio.current_task():
+            sup.cancel()
+            try:
+                await sup
+            except (asyncio.CancelledError, Exception):
+                pass
         current = asyncio.current_task()
         for t in tasks:
             if t is not current:
@@ -733,14 +767,91 @@ class Monitor:
         return self.last_tick.get(cluster)
 
     async def tick_if_stale(self, cluster: str, max_age_s: float = 20.0) -> bool:
-        """Run a tick now when the last one is older than ``max_age_s`` (section 4 job_status/job_control)."""
-        if getattr(self.service, "lease_token", None) is None:
-            return False
+        """True when a tick ran now (section 4 job_status/job_control). See :meth:`reconcile` for the reason."""
+        return (await self.reconcile(cluster, max_age_s)).ticked
+
+    async def reconcile(self, cluster: str, max_age_s: float = 20.0) -> ReconcileReport:
+        """Bring the ledger up to date before a tool reads or writes it (section 4 "a tick is run first").
+
+        A tool must never serve a silently frozen ledger. When we do not hold the lease we first try to take it
+        (``lease_acquire`` grants it when the holder is provably dead or its row is stale, section 5.8) and
+        revive the loops; only a lease held by a *live* other process makes this give up -- and then ``why``
+        says so, so the caller can put it in front of the user instead of pretending the rows are current.
+        """
         last = self.last_tick.get(cluster)
-        if last is not None and time.time() - last < max_age_s:
-            return False
+        # A last_tick in the future (a backwards clock adjustment) must not read as "eternally fresh".
+        if max_age_s > 0 and last is not None and 0 <= time.time() - last < max_age_s:
+            return ReconcileReport(True, fresh=True)
+        if getattr(self.service, "lease_token", None) is None:
+            why = await self._reclaim_lease()
+            if why is not None:
+                return ReconcileReport(False, why=why)
+        else:
+            await self.ensure_running()       # we own the lease and the loops are down: this is our job again
         report = await self.tick_now(cluster)
-        return report.ok
+        if report.ok:
+            return ReconcileReport(True, ticked=True)
+        return ReconcileReport(False, why=f"the {cluster} tick failed: {report.error}")
+
+    async def _reclaim_lease(self) -> str | None:
+        """Try to become the Monitor again; None on success, else the reason to show the user (section 5.8)."""
+        now = time.time()
+        if now - self._last_reclaim < RECLAIM_MIN_S:
+            return self._no_lease_why()
+        self._last_reclaim = now
+        try:
+            info = await self.service.acquire_lease()
+        except Exception as e:  # pragma: no cover - defensive: a store error must not hide the real reason
+            log.warning("lease takeover failed: %s", e)
+            return self._no_lease_why()
+        if not info.acquired:
+            return self._no_lease_why(info.owner_pid)
+        log.info("monitor lease re-acquired (token %s, %s); reviving the loops", info.token, info.reason)
+        await self.ensure_running()
+        return None
+
+    async def ensure_running(self) -> None:
+        """Make the loops run again, whether they were stopped wholesale or died one at a time."""
+        if self.alive():
+            return
+        if self.running:
+            await self.supervise_once()       # ``start()`` is a no-op while running: revive the dead loops
+        else:
+            self.start()
+
+    def _no_lease_why(self, owner_pid: int | None = None) -> str:
+        holder = owner_pid if owner_pid is not None else getattr(self.service, "lease_lost_to", None)
+        who = f" (pid {holder})" if holder else ""
+        return (f"the ledger is not reconciled: another slurm-mcp process{who} holds the Monitor lease; "
+                "run 'slurm-mcp monitor takeover --force' if that process is gone")
+
+    # -- liveness (section 5.2 "the loop must survive anything") ----------------------------------------------
+
+    def alive(self, cluster: str | None = None) -> bool:
+        """True when the loops are running and none of them owes a tick by more than ``STALL_GRACE_S``."""
+        if not self.running:
+            return False
+        names = [cluster] if cluster else list(self._tasks)
+        now = time.time()
+        for name in names:
+            task = self._tasks.get(name)
+            if task is None or task.done() or now > self.due.get(name, now) + STALL_GRACE_S:
+                return False
+        return True
+
+    def health(self, cluster: str | None = None) -> str | None:
+        """None when healthy, else why the Monitor is not ticking, in the words tools show the user."""
+        if not self.running:
+            return f"stopped ({self.stopped_reason})" if self.stopped_reason else "not running"
+        now = time.time()
+        for name in ([cluster] if cluster else list(self._tasks)):
+            task = self._tasks.get(name)
+            if task is None or task.done():
+                return f"the {name} loop is dead"
+            overdue = now - self.due.get(name, now)
+            if overdue > STALL_GRACE_S:
+                return f"the {name} loop has owed a tick for {int(overdue)}s"
+        return None
 
     async def tick_now(self, cluster: str) -> TickReport:
         """One tick outside the loop (serialised with it per cluster). Raises ``LeaseLost`` only via the loop."""
@@ -809,6 +920,7 @@ class Monitor:
             try:
                 if not first:
                     timeout = self.interval_for(cluster)
+                    self.due[cluster] = time.time() + timeout + BACKOFF_MAX_S   # + room for the tick itself
                     try:
                         await asyncio.wait_for(ev.wait(), timeout=timeout)
                     except asyncio.TimeoutError:
@@ -827,6 +939,50 @@ class Monitor:
             except Exception as e:  # pragma: no cover - defensive: the loop must survive anything
                 log.exception("monitor %s: unexpected error: %s", cluster, e)
                 self.failures[cluster] = self.failures.get(cluster, 0) + 1
+
+    async def _supervise(self) -> None:
+        """Section 5.2: a loop that ends without us stopping it is a dead Monitor -- restart it and say so.
+
+        Before this existed, a task that fell out of ``_loop`` (or was never revived after a lease handover)
+        left every job frozen in its last observed state while ``clusters()`` still reported the Monitor as
+        ours: no tick, no events, and ``job_status``/``job_control`` quietly serving a ledger nobody updated.
+        """
+        while self.running:
+            try:
+                await asyncio.sleep(SUPERVISE_S)
+                if not self.running:
+                    return
+                await self.supervise_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # pragma: no cover - the supervisor itself must survive anything
+                log.exception("monitor supervisor: %s", e)
+
+    async def supervise_once(self) -> list[str]:
+        """Restart every loop that is no longer running; returns the clusters it revived."""
+        revived: list[str] = []
+        for name in self.service.registry.names():
+            task = self._tasks.get(name)
+            if task is not None and not task.done():
+                continue
+            exc = task.exception() if task is not None and not task.cancelled() else None
+            n = self.restarts_of_loop[name] = self.restarts_of_loop.get(name, 0) + 1
+            log.warning("monitor %s: loop was dead (%s); restarting (%d)", name, exc or "no exception", n)
+            self._kicks.setdefault(name, asyncio.Event()).set()
+            self._spawn(name)
+            revived.append(name)
+            if n == 1:
+                await self._emit_stalled(name, f"the {name} monitor loop died and was restarted"
+                                               + (f": {exc}" if exc else ""))
+        return revived
+
+    async def _emit_stalled(self, cluster: str, summary: str) -> None:
+        try:
+            await self.events.emit("needs_attention", cluster=cluster, summary=summary,
+                                   payload={"why": "monitor_stalled",
+                                            "hint": "job_status(ids) reconciles on demand; see clusters() for the lease"})
+        except Exception as e:  # pragma: no cover
+            log.warning("could not record the monitor stall: %s", e)
 
     async def _lease_lost(self, exc: LeaseLost) -> None:
         if self.stopped_reason == "lease_lost":
@@ -1466,7 +1622,8 @@ async def _await_maybe(value: Any) -> Any:
 
 
 __all__ = [
-    "Observation", "Outcome", "TickPlan", "TickReport", "Monitor", "apply_observation", "classify_sacct", "classify_helper",
+    "Observation", "Outcome", "TickPlan", "TickReport", "ReconcileReport", "Monitor", "apply_observation",
+    "classify_sacct", "classify_helper",
     "helper_timeout", "cancelled_by", "oom_suspected", "signum", "spec_of", "target_of", "time_limit_s", "rc_path_for",
     "prior_kind_keys", "terminal_hint", "TERMINAL_KINDS", "LOST_HINT",
 ]

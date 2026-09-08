@@ -18,8 +18,9 @@ CONFIGURE_DESC = (
     "max_moves_per_hour, hysteresis_h}. notify (NotifyPolicy): toast (Windows toasts on/off), toast_kinds, "
     "webhook_url + webhook_kinds (JSON POST per event), email (adds --mail-type=END,FAIL,REQUEUE,TIME_LIMIT_90 "
     "--mail-user to every submission), quiet_hours [start, end) local hours. Patches merge into the stored "
-    "policy, are validated (E_INVALID_SPEC on unknown keys) and take effect for the next placement/tick. "
-    "Returns the effective policies."
+    "policy, are validated (E_INVALID_SPEC on unknown keys) and take effect for the next placement/tick. A "
+    "placement patch also kicks the Monitor, so a raised max_pending_per_target releases the jobs already held "
+    "locally in QUEUED instead of applying only to later submissions. Returns the effective policies."
 )
 
 

@@ -232,30 +232,57 @@ class Service:
             try:
                 await asyncio.sleep(LEASE_LOOP_S)
                 if self.lease_token is not None:
-                    await self.renew_lease()
+                    if await self.renew_lease():
+                        await self._ensure_monitor_running()   # we hold the lease: the Monitor must be ticking
                 else:
                     info = await self.acquire_lease()
                     if info.acquired:
                         log.info("monitor lease acquired (token %s, %s)", info.token, info.reason)
-                        mon = self.components.get("monitor")
-                        start = getattr(mon, "start", None)
-                        if callable(start):
-                            res = start()
-                            if asyncio.iscoroutine(res):
-                                await res
+                        await self._ensure_monitor_running()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 log.warning("lease loop: %s", e)
 
+    async def _ensure_monitor_running(self) -> None:
+        """Holding the lease and not ticking is the one state nobody may sit in (section 5.2).
+
+        ``Monitor.start()`` is a no-op while the loops run, so this is safe to call on every lease renewal; it
+        matters after a handover, after ``on_lease_lost`` stopped us, and whenever a loop died underneath.
+        """
+        mon = self.components.get("monitor")
+        if mon is None or self.lease_token is None:
+            return
+        alive = getattr(mon, "alive", None)
+        if callable(alive) and alive():
+            return
+        ensure = getattr(mon, "ensure_running", None) or getattr(mon, "start", None)
+        if not callable(ensure):
+            return
+        log.info("monitor is not ticking while we hold the lease: starting it")
+        res = ensure()
+        if asyncio.iscoroutine(res):
+            await res
+
     def monitor_status(self) -> str:
-        """``self`` | ``held by pid N`` | ``lost to pid N`` | ``none`` (read from the ledger, section 4 clusters)."""
+        """``self`` | ``self (<why>)`` | ``held by pid N`` | ``lost to pid N`` | ``none`` (section 4 clusters).
+
+        Holding the lease is not the same as ticking: a stopped or stalled Monitor used to report a confident
+        ``self`` while every job sat frozen at its last observed state, so the health of the component is part
+        of the answer.
+        """
         if self.lease_lost_to is not None and self.lease_token is None:
             return f"lost to pid {self.lease_lost_to}"
         try:
-            return self.store.read_sync(lambda c: self.store.monitor_status(c, self.lease_token))
+            status = self.store.read_sync(lambda c: self.store.monitor_status(c, self.lease_token))
         except Exception:
             return "none"
+        if status != "self":
+            return status
+        mon = self.components.get("monitor")
+        health = getattr(mon, "health", None)
+        why = health() if callable(health) else None
+        return f"self ({why})" if why else "self"
 
     # -- accessors -----------------------------------------------------------------------------------------------
 
@@ -335,6 +362,40 @@ class Service:
             res = fn(cluster, max_age_s)
             return bool(await res) if asyncio.iscoroutine(res) else bool(res)
         return False
+
+    async def reconcile(self, cluster: str, max_age_s: float = TICK_STALE_S) -> str | None:
+        """Bring the ledger up to date; None when it is current, else why it is not (section 4).
+
+        Tools call this instead of :meth:`tick_if_stale` so that a Monitor which cannot tick shows up in their
+        ``summary`` rather than as rows that quietly stopped changing.
+        """
+        mon = self.components.get("monitor")
+        fn = getattr(mon, "reconcile", None) if mon is not None else None
+        if not callable(fn):
+            return None if mon is None else "the ledger is not reconciled: no Monitor is attached"
+        try:
+            report = fn(cluster, max_age_s)
+            if asyncio.iscoroutine(report):
+                report = await report
+        except Exception as e:          # a failed reconcile degrades the read, it never fails the tool
+            log.warning("%s: reconcile failed: %s", cluster, e)
+            return f"the ledger may be stale: reconciling {cluster} failed ({type(e).__name__}: {e})"
+        return None if getattr(report, "ok", False) else getattr(report, "why", None)
+
+    async def _kick_monitor(self, cluster: str | None = None) -> None:
+        """Ask the Monitor for a tick within 5 s on one or every cluster (section 5.2 ``kick``)."""
+        mon = self.components.get("monitor")
+        kick = getattr(mon, "kick", None)
+        if not callable(kick):
+            return
+        await self._ensure_monitor_running()
+        for name in ([cluster] if cluster else self.registry.names()):
+            try:
+                res = kick(name)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as e:  # pragma: no cover - a Monitor bug never fails the caller
+                log.warning("monitor kick for %s failed: %s", name, e)
 
     def last_tick_local(self, cluster: str) -> float | None:
         mon = self.components.get("monitor")
@@ -513,6 +574,9 @@ class Service:
                 warnings.append("not discovered yet: call clusters(refresh=True) or cluster_status")
             elif not caps_fresh(caps):
                 warnings.append("discovery cache older than 24 h (refreshes on next use)")
+            if monitor != "self":
+                warnings.append(f"monitor {monitor}: job states are only as fresh as the last tick "
+                                "(job_status(ids) reconciles the ids it is given)")
             last_tick = self.last_tick_local(name)
             rows.append(ClusterRow(
                 name=name, host=profile.host, transfer_host=profile.transfer_host or profile.data_host,
@@ -789,6 +853,10 @@ class Service:
                 self.store.kv_set(conn, POLICY_PLACEMENT_KEY, pl)
                 self.store.kv_set(conn, POLICY_NOTIFY_KEY, nt)
             await self.store.write(fn)
+        if placement is not None:
+            # A new cap is worthless if it only applies to the next submit: the jobs held locally in QUEUED are
+            # released by the Monitor's step 10b, so make it look at them now instead of at its own next tick.
+            await self._kick_monitor()
         summary = (f"updated {', '.join(changed)}" if changed else "current policies") + \
             f": objective={self._placement.objective}, su_reserve={self._placement.su_reserve:g}, " \
             f"toast={'on' if self._notify.toast else 'off'}, email={self._notify.email or 'none'}"

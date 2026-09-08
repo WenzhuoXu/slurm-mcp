@@ -17,7 +17,7 @@ import logging
 import re
 import secrets
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal, Optional
 
 from .. import _mcp
@@ -32,6 +32,7 @@ from ..render import expand_pattern
 from ..slurm.states import AttemptState, JobState, LIVE, TERMINAL, map_slurm_state
 from ..store import loads_json, parse_transfer_handle
 from ..submitter import Submitter, target_from_json
+from ..service import TICK_STALE_S
 from . import BIG_RESULT_META, run_tool
 
 log = logging.getLogger("slurm_mcp.tools.jobs")
@@ -78,7 +79,9 @@ STATUS_DESC = (
     "last_log_line, cost_su/cost_worst_su, attempts_count, paths {cluster, workdir, ctrl_dir, stdout, stderr} of the "
     "current attempt, dependencies [{handle, type, status}], dependents, alloc/transfer/cmd blocks where relevant and "
     "next_action (the call to make next). detail='full' adds the attempt history and the raw scontrol fields of live "
-    "jobs. Runs one monitor tick first when the last one is older than 20 s. Prefer wait_for_events to poll."
+    "jobs. Runs one monitor tick first when the last one is older than 20 s, restarting a Monitor that stopped; when "
+    "that is impossible (another process holds the monitor lease) summary says the states are the last observed ones. "
+    "Prefer wait_for_events to poll."
 )
 LOGS_DESC = (
     "Read a job's stdout/stderr (stream out, err or both): the last tail_lines (default 80), or grep -n -E matches, or a "
@@ -96,7 +99,10 @@ CONTROL_DESC = (
     "graceful=False kills now. a3 releases the allocation (release file + scancel); a3.c2 writes the command's kill "
     "file; t4 cancels the transfer. hold/release/requeue map to scontrol; hold pins placement (the rebalancer leaves "
     "the job alone) and release restores it; signal sends 'scancel --signal=<sig> --full'. Partial failures are per-id "
-    "outcomes, not errors. More than 10 ids require confirm=True (E_CONFIRM_REQUIRED). Runs a tick first when stale."
+    "outcomes, not errors. More than 10 ids require confirm=True (E_CONFIRM_REQUIRED). Runs a tick first when stale, "
+    "and an immediate scancel is reconciled before returning, so 'cancelled' means the job is gone and not merely that "
+    "scancel was sent: a job that had already ended comes back already_terminal, one still live comes back cancelling. "
+    "If the ledger could not be reconciled at all (another process holds the monitor lease) summary says so."
 )
 
 
@@ -234,12 +240,9 @@ async def list_jobs(service: Any, cluster: str | None = None, state: str = "acti
     # ``kv.untracked.<cluster>`` is written by the Monitor tick (section 5.2 step 8). On a freshly started server
     # -- or when nothing is tracked, so the tick runs at its slowest cadence -- that key is empty or stale, and
     # "what is in my queue?" would answer "nothing" while the real queue is full. Refresh first (one squeue).
+    notes: list[str] = []
     if include_untracked:
-        for name_ in ([cluster] if cluster else service.registry.names()):
-            try:
-                await service.tick_if_stale(name_, 20)
-            except Exception as exc:  # an unreachable cluster must not fail the whole listing
-                log.warning("list_jobs: tick for %s failed: %s", name_, exc)
+        notes = await _reconcile(service, [cluster] if cluster else service.registry.names())
 
     def fn(conn: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         rows = store.list_jobs(conn, states=list(states) if states is not None else None,
@@ -281,6 +284,7 @@ async def list_jobs(service: Any, cluster: str | None = None, state: str = "acti
         summary += f"; {n_untracked} untracked squeue row(s)"
     if truncated:
         summary += f"; showing {limit_n}"
+    summary += "".join(f"; {n}" for n in notes)
     nxt = None
     if truncated:
         nxt = "raise limit or narrow with cluster/state/name"
@@ -403,6 +407,25 @@ async def _adopt(service: Any, cluster: str, slurm_id: str) -> str:
     return await store.write(fn)
 
 
+async def _reconcile(service: Any, clusters: Iterable[str], max_age_s: float = TICK_STALE_S) -> list[str]:
+    """Bring the ledger up to date for ``clusters``; the notes it returns belong in the tool's ``summary``.
+
+    A tool that reads or changes job state must not present the ledger as current when nothing reconciled it:
+    with a dead Monitor every row keeps its last observed state forever, so ``job_status`` would answer
+    ``SUBMITTED`` for a job that finished hours ago and ``job_control`` would report a cancel it only queued.
+    """
+    notes: list[str] = []
+    for cluster in clusters:
+        try:
+            why = await service.reconcile(cluster, max_age_s)
+        except Exception as exc:      # a failed reconcile degrades the answer, it never fails the tool
+            log.warning("reconcile of %s failed: %s", cluster, exc)
+            why = f"the ledger may be stale: reconciling {cluster} failed ({type(exc).__name__})"
+        if why and why not in notes:
+            notes.append(why)
+    return notes
+
+
 async def job_status(service: Any, ids: Sequence[str], detail: str = "normal") -> JobStatusResult:
     """Section 4 ``job_status`` (ledger + one tick when stale; adoption of ``<cluster>:<slurm_id>``)."""
     if detail not in ("normal", "full"):
@@ -421,11 +444,7 @@ async def job_status(service: Any, ids: Sequence[str], detail: str = "normal") -
             handles.append((p, p["id"]))
     rows = await store.read(lambda c: {h: store.get_job(c, h) for _, h in handles if not h.startswith("t")})
     clusters = {r["cluster"] for r in rows.values() if r and r.get("cluster")}
-    for cluster in clusters:
-        try:
-            await service.tick_if_stale(cluster, 20)
-        except Exception:  # a failed tick never blocks a status read
-            pass
+    notes = await _reconcile(service, clusters)
     if clusters:
         rows = await store.read(lambda c: {h: store.get_job(c, h) for _, h in handles if not h.startswith("t")})
     full = detail == "full"
@@ -476,7 +495,7 @@ async def job_status(service: Any, ids: Sequence[str], detail: str = "normal") -
     parts = [f"{d.handle} {d.state.value if d.state else (d.transfer.state if d.transfer else '?')}"
              + (f" ({d.reason})" if d.reason and d.state and d.state.value in ("SUBMITTED", "QUEUED") else "")
              for d in details]
-    summary = "; ".join(parts)
+    summary = "; ".join(parts + notes)
     nxt = details[0].next_action if len(details) == 1 else "wait_for_events(timeout_s=300) to follow them"
     return JobStatusResult(summary=summary, unread_events=await service.unread(), jobs=details, next=nxt)
 
@@ -676,11 +695,7 @@ async def job_control(service: Any, ids: Sequence[str], action: str, signal: str
     store = service.store
     rows = await store.read(lambda c: {p["base"]: store.get_job(c, p["base"]) for p in parsed if p["kind"] == "job"})
     clusters = {r["cluster"] for r in rows.values() if r}
-    for cluster in clusters:
-        try:
-            await service.tick_if_stale(cluster, 20)
-        except Exception:
-            pass
+    notes = await _reconcile(service, clusters)
     if clusters:
         rows = await store.read(lambda c: {p["base"]: store.get_job(c, p["base"]) for p in parsed if p["kind"] == "job"})
     now_local = time.time()
@@ -690,12 +705,54 @@ async def job_control(service: Any, ids: Sequence[str], action: str, signal: str
             results.append(await _control_one(service, p, rows.get(p.get("base")), action, signal, graceful, reason, now_local))
         except SlurmMcpError as e:
             results.append(ControlOutcome(id=p["id"], accepted=False, outcome="error", message=str(e)))
+    # ``outcome="cancelled"`` means the scancel already went out, but the ledger state behind it is written by
+    # the Monitor's next tick (section 5.2 step 5, section 6 "per-id acceptance is judged by the next tick"). Do
+    # that tick here rather than leave the caller with "10/10 accepted" over rows that never move: a reconcile
+    # after the side effect is what makes the reported outcome true. ``terminating`` is excluded on purpose --
+    # its hard kill is due at ``cancel_hard_ts``, and the tick that enforces that deadline is not this one.
+    if clusters and any(r.accepted and r.outcome == "cancelled" for r in results):
+        notes += [n for n in await _reconcile(service, clusters, 0) if n not in notes]
+        results = await _restate(service, parsed, results)
     ok = sum(1 for r in results if r.accepted)
     summary = f"{action}: {ok}/{len(results)} accepted" + "".join(
         f"; {r.id} {r.outcome}" + (f" ({r.message})" if r.message and not r.accepted else "") for r in results[:10])
+    summary += "".join(f"; {n}" for n in notes)
     handles = [p["base"] for p in parsed if p["kind"] == "job"]
     nxt = f"wait_for_events(job_ids={handles!r}, timeout_s=300) to see the resulting state" if handles else None
     return ControlResult(summary=summary, unread_events=await service.unread(), action=action, results=results, next=nxt)
+
+
+async def _restate(service: Any, parsed: Sequence[Mapping[str, Any]], results: Sequence[ControlOutcome],
+                   ) -> list[ControlOutcome]:
+    """Report each job's state as the reconcile left it, so ``outcome`` describes the ledger and not a hope.
+
+    A pending job that ``scancel`` really removed comes back CANCELLED and keeps ``outcome="cancelled"``; one
+    that had already finished before the cancel reached it says so (``outcome="already_terminal"``) instead of
+    claiming a cancel that never happened; one still live after its TERM keeps ``terminating``.
+    """
+    by_id = {p["id"]: p for p in parsed}
+    handles = {p["base"] for p in parsed if p.get("kind") == "job" and p.get("base")}
+    if not handles:
+        return list(results)
+    store = service.store
+    rows = await store.read(lambda c: {h: store.get_job_base(c, h) for h in handles})
+    out: list[ControlOutcome] = []
+    for r in results:
+        p = by_id.get(r.id)
+        row = rows.get(p["base"]) if p and p.get("base") else None
+        if not r.accepted or row is None or p.get("cmd") or p.get("task") is not None:
+            out.append(r)
+            continue
+        state = str(row.get("state"))
+        if r.outcome == "cancelled" and state in {str(s) for s in TERMINAL} and state != str(JobState.CANCELLED):
+            out.append(r.model_copy(update={"outcome": "already_terminal",
+                                            "message": f"the job had already ended {state}"}))
+        elif r.outcome == "cancelled" and state not in {str(s) for s in TERMINAL}:
+            out.append(r.model_copy(update={"outcome": "cancelling",
+                                            "message": f"{r.message or 'scancel sent'}; still {state}"}))
+        else:
+            out.append(r)
+    return out
 
 
 async def _control_one(service: Any, p: dict[str, Any], row: dict[str, Any] | None, action: str, signal: str | None,
