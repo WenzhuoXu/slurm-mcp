@@ -53,6 +53,11 @@ CATALOGUE: dict[str, str] = {
     "E_INVALID_SPEC": "correct the job spec field named in the message",
     "E_HELPER": "the remote helper bundle is missing or stale; submit_job/allocate redeploys it, or run 'slurm-mcp helpers deploy {cluster}'",
     "E_STATE": "the object is in state {state}; this action is not valid there",
+    # --- section 14: machines with no scheduler -----------------------------------------------------
+    "E_NO_SCHEDULER": "{cluster} is a plain machine (scheduler=none): submit_job, allocate, alloc_run, run_command, the file tools and collect_results work there; anything that needs a queue does not",
+    "E_NO_GPU_FREE": "cluster_status('{cluster}', detail='gpus') shows who holds what; wait for a device to free, lower resources.gpus, or name fewer gpu_types",
+    "E_LAUNCH_FAILED": "read the message from host-launch.sh; the run script and its ctrl dir are on the machine for inspection",
+    "E_LAUNCH_AMBIGUOUS": "wait for wait_for_events(kinds=['submitted','submit_failed']); the server confirms the pid from the ctrl dir and never launches twice",
 }
 
 CODES: frozenset[str] = frozenset(CATALOGUE)

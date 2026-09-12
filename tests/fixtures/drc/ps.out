@@ -1,0 +1,6 @@
+      1 root        168558 /sbin/init splash
+   2428 root        168533 /usr/bin/<a service with a token in its argv, removed>
+   3104 root        168520 /usr/bin/nvidia-persistenced --user nvidia-persistenced
+   4791 wxu         168376 /usr/bin/gnome-keyring-daemon --start --foreground --components=secrets
+ 318244 chaneuis      8123 python train.py --config configs/ddpm.yaml --batch-size 64
+3306150 wxu             12 ps -eo pid=,user=,etimes=,args=

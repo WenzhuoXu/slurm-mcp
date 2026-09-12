@@ -1,7 +1,9 @@
-"""Capture raw SLURM command outputs from a real cluster into tests/fixtures/<cluster>/.
+"""Capture raw command outputs from a real host into tests/fixtures/<name>/.
 
-Usage: python scripts/collect_fixtures.py <cluster-profile> [job_id_running] [job_id_pending]
-Each command's stdout/stderr/rc is stored so parser tests run against genuine output.
+Usage: python scripts/collect_fixtures.py <profile> [job_id_running] [job_id_pending]
+       python scripts/collect_fixtures.py <profile> --host          # a machine with no scheduler (design 14)
+
+Each command stdout/stderr/rc is stored so parser tests run against genuine output rather than invented text.
 """
 from __future__ import annotations
 
@@ -48,13 +50,45 @@ COMMANDS = {
 }
 
 
+# A machine with no scheduler (design section 14.2): the same queries host/commands.py issues, one per file, so
+# tests/fixtures/<machine>/ can hold real output instead of the hand-written stand-ins.
+GPU_FIELDS = ("index,uuid,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,compute_mode,"
+              "persistence_mode,driver_version,name")
+APP_FIELDS = "pid,used_memory,gpu_uuid,process_name"
+HOST_COMMANDS = {
+    "gpu": f"nvidia-smi --query-gpu={GPU_FIELDS} --format=csv,noheader,nounits",
+    "gpu_apps": f"nvidia-smi --query-compute-apps={APP_FIELDS} --format=csv,noheader,nounits",
+    "nvidia_smi_l": "nvidia-smi -L",
+    "ps": "ps -eo pid=,user=,etimes=,args= | head -400",
+    "os": "printf '%s|%s|%s|' \"$(uname -s)\" \"$(uname -r)\" \"$(uname -m)\"; "
+          "( . /etc/os-release 2>/dev/null; printf '%s\n' \"${PRETTY_NAME:-}\" )",
+    "cpu": "printf '%s|' \"$(nproc)\"; sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1",
+    "meminfo": "head -8 /proc/meminfo",
+    "loadavg": "cat /proc/loadavg; cat /proc/uptime",
+    "cuda": "nvcc --version; echo \"CUDA_HOME=${CUDA_HOME:-}\"; ls -d /usr/local/cuda* 2>/dev/null",
+    "who": "who",
+    "df_home": "df -Pk \"$HOME\"",
+    "env": 'echo "$HOME|$USER|$(hostname -f 2>/dev/null || hostname)|${PROJECT:-}|${SCRATCH:-}|${LOCAL:-}|'
+           '$(date +%s)|$(date +%z)|$(id -gn)|$(id -Gn)"',
+    "tools": ("for t in nvidia-smi nvcc bash nohup setsid timeout tar stat ps pkill flock rsync jq sha256sum "
+              "python3 conda uv module docker apptainer singularity tmux git free uptime who; do "
+              "printf '%s=' \"$t\"; command -v \"$t\" >/dev/null 2>&1 && echo 1 || echo 0; done"),
+}
+
+
 async def main() -> None:
     name = sys.argv[1]
-    extra_jobs = sys.argv[2:]
+    args = sys.argv[2:]
+    host_mode = "--host" in args
+    extra_jobs = [a for a in args if not a.startswith("-")]
     out = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / name
     out.mkdir(parents=True, exist_ok=True)
-    cmds = dict(COMMANDS)
-    for j in extra_jobs:
+    if host_mode:
+        cmds = dict(HOST_COMMANDS)
+        print(f"capturing {len(cmds)} machine probes from {name} (design section 14.2)")
+    else:
+        cmds = dict(COMMANDS)
+    for j in extra_jobs if not host_mode else []:
         cmds[f"scontrol_show_job_{j}"] = f"scontrol show job {j} -o"
         cmds[f"sacct_job_{j}"] = f"sacct -j {j} -n -P --format={SACCT_FMT}"
     index = {}

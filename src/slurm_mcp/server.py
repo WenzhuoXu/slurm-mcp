@@ -39,10 +39,16 @@ OPTIONAL_COMPONENTS: tuple[tuple[str, str, str], ...] = (
     ("submitter", "slurm_mcp.submitter", "Submitter"),
     ("transfers", "slurm_mcp.transfer", "TransferManager"),
     ("alloc", "slurm_mcp.alloc", "AllocManager"),
+    ("host", "slurm_mcp.host.runner", "HostRunner"),
 )
 
 INSTRUCTIONS = (
-    "Tools for running SLURM jobs on SSH clusters configured with `slurm-mcp cluster add`. Job handles look like "
+    "Tools for running jobs on SSH hosts configured with `slurm-mcp cluster add` (a SLURM cluster) or "
+    "`slurm-mcp host add` (a plain machine with no scheduler, e.g. a lab GPU box). `clusters()` says which is "
+    "which; on a machine there is no queue, so `submit_job` starts the job immediately with CUDA_VISIBLE_DEVICES "
+    "pinned to devices nobody else is using, `slurm_id` is a pid, `cluster_status` lists devices instead of "
+    "partitions, a job whose GPUs are all busy waits as QUEUED until they free, and `plan_job`/`rebalance`/"
+    "`hold` do not apply (they say so). Job handles look like "
     "`j17`, allocations `a3` (commands `a3.c2`), transfers `t4`, plans `p9`. Typical flow: `plan_job` (optional) -> "
     "`submit_job` -> `wait_for_events(timeout_s=300)` or `job_status` -> `job_logs` -> `collect_results`. Every "
     "response includes `unread_events`; when > 0 call `wait_for_events(timeout_s=0)`. `wait_for_events` with a long "

@@ -37,14 +37,15 @@ WRAP_SH_PATCH: tuple[tuple[str, str], ...] = (
 
 
 def _design_blocks() -> list[str]:
+    """The helper scripts as design.md carries them, in BUNDLE_FILES order (section 7, then section 14.4)."""
     text = DESIGN.read_text(encoding="utf-8")
     blocks = re.findall(r"```bash\n(#!/bin/bash\n.*?)```", text, re.S)
-    assert len(blocks) >= 3
-    return blocks[:3]
+    assert len(blocks) >= len(BUNDLE_FILES)
+    return blocks[:len(BUNDLE_FILES)]
 
 
 def test_bundle_files_order():
-    assert BUNDLE_FILES == ("wrap.sh", "submit.sh", "alloc-agent.sh")
+    assert BUNDLE_FILES == ("wrap.sh", "submit.sh", "alloc-agent.sh", "host-launch.sh")
 
 
 @pytest.mark.parametrize("name", BUNDLE_FILES)
@@ -87,11 +88,13 @@ def test_sha8_changes_with_content(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(not DESIGN.exists(), reason="docs/design.md not present")
 def test_helpers_verbatim_from_design_section_7():
-    """submit.sh and alloc-agent.sh are copied exactly from the ```bash blocks of design.md section 7;
-    wrap.sh is the design text with exactly the documented re-wait patch applied."""
+    """submit.sh, alloc-agent.sh and host-launch.sh are copied exactly from the ```bash blocks of design.md
+    (section 7, and section 14.4 for the host launcher); wrap.sh is the design text with exactly the documented
+    re-wait patch applied."""
     blocks = dict(zip(BUNDLE_FILES, _design_blocks()))
     assert read_helper("submit.sh") == blocks["submit.sh"]
     assert read_helper("alloc-agent.sh") == blocks["alloc-agent.sh"]
+    assert read_helper("host-launch.sh") == blocks["host-launch.sh"]
     patched = blocks["wrap.sh"]
     for old, new in WRAP_SH_PATCH:
         assert patched.count(old) == 1, f"design.md wrap.sh no longer contains the patched line: {old!r}"
@@ -130,3 +133,14 @@ def test_alloc_agent_contract_markers():
     agent = read_helper("alloc-agent.sh")
     for needle in ("*.bg.sh", '"$b.kill"', '"$CTRL/release"', "idle release", "status ready", '"fg":"%s"'):
         assert needle in agent
+
+
+def test_host_launch_contract_markers():
+    """The section 14.4 contract: one answer line, idempotent through the pid file, never a second launch."""
+    launch = read_helper("host-launch.sh")
+    for needle in ("PID ", "ERR 2", "ERR 3", "ERR 4", "already launched", 'mkdir "$CTRL/.launch.lock"',
+                   "SLURM_MCP_STDOUT", "SLURM_MCP_STDERR", "setsid", "nohup", '[ -s "$CTRL/pid" ]'):
+        assert needle in launch, needle
+    # the launcher must never start anything when a pid is already recorded
+    before_lock = launch.split("mkdir \"$CTRL/.launch.lock\"")[0]
+    assert '[ -s "$CTRL/pid" ]' in before_lock

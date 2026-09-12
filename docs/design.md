@@ -309,7 +309,7 @@ Transactions: every write goes through `store.write(fn)` = `BEGIN IMMEDIATE; fn(
 
 ### 3.4 Event kinds and payloads (events.py)
 
-Every payload includes `handle, cluster, slurm_id, state`. Kinds: `queued{target, why}` (held locally by a cap), `submitted{target, attempt_no, est_start_ts, stdout_path, workdir, ctrl_dir, injected, warnings}`, `submit_failed{error_code, stderr, hint}`, `started{node, wait_s}`, `completed|failed|timeout|oom|cancelled|preempted|node_fail|lost{exit_code, exit_signal, elapsed_s, time_limit_s, cost_su, stdout_path, last_line, cause, source ("sacct"|"helper"|"helper+sacct"|"squeue"), restarts, by}` (`preempted`/`node_fail` are emitted **non-terminal** with `requeued: true` when SLURM requeues; terminal otherwise), `requeued{cause, restarts, attempt_no}`, `rebalanced{from_target, to_target, old_slurm_id, new_slurm_id, gain_h, new_workdir}`, `held{reason}`, `dependency_updated{dependent, new_dependency}`, `needs_attention{why, hint}` (`why` ∈ `max_restarts, requeue_loop, submit_unconfirmed, submit_stuck, duplicate_cancelled, quota, heartbeat_stale, restart_cost, dependency_unsatisfiable, lease_lost, db_corrupt`), `alloc_ready{node, end_ts}`, `alloc_expiring{minutes_left}`, `alloc_ended{}`, `cmd_done{cmd_id, rc, out_path}`, `transfer_done{transfer_id, files, bytes, seconds, renamed: [{remote, local}]}`, `transfer_failed{transfer_id, error}`, `cluster_unreachable{error, hint}`, `cluster_recovered{}`, `quota_warning{path, used_pct}`. `payload.observed_late = true` when a transition is detected by the first tick after a server restart.
+Every payload includes `handle, cluster, slurm_id, state`. Kinds: `queued{target, why}` (held locally by a cap), `submitted{target, attempt_no, est_start_ts, stdout_path, workdir, ctrl_dir, injected, warnings}`, `submit_failed{error_code, stderr, hint}`, `started{node, wait_s}`, `completed|failed|timeout|oom|cancelled|preempted|node_fail|lost{exit_code, exit_signal, elapsed_s, time_limit_s, cost_su, stdout_path, last_line, cause, source ("sacct"|"helper"|"helper+sacct"|"squeue"), restarts, by}` (`preempted`/`node_fail` are emitted **non-terminal** with `requeued: true` when SLURM requeues; terminal otherwise), `requeued{cause, restarts, attempt_no}`, `rebalanced{from_target, to_target, old_slurm_id, new_slurm_id, gain_h, new_workdir}`, `held{reason}`, `dependency_updated{dependent, new_dependency}`, `needs_attention{why, hint}` (`why` ∈ `max_restarts, requeue_loop, submit_unconfirmed, submit_stuck, duplicate_cancelled, quota, heartbeat_stale, restart_cost, dependency_unsatisfiable, lease_lost, db_corrupt` and, on a machine with no scheduler, `vanished, cancel_grace`; §14.5), `alloc_ready{node, end_ts}`, `alloc_expiring{minutes_left}`, `alloc_ended{}`, `cmd_done{cmd_id, rc, out_path}`, `transfer_done{transfer_id, files, bytes, seconds, renamed: [{remote, local}]}`, `transfer_failed{transfer_id, error}`, `cluster_unreachable{error, hint}`, `cluster_recovered{}`, `quota_warning{path, used_pct}`. `payload.observed_late = true` when a transition is detected by the first tick after a server restart. On a machine with no scheduler (§14) the same kinds carry `pid`, `gpu_devices`, `cuda_visible_devices` and `scheduler: "none"`, and `source` may be `"pid"` (the process is gone and wrote no status) or `"pid_file"` (a lost launch reply confirmed from the ctrl dir).
 ## 4. Tool surface (the contract)
 
 Common base: `class Result(BaseModel): summary: str; unread_events: int = 0; next: str | None = None`. All 20 tools are `async def`, take `ctx: Context` where noted, and use `_mcp.read_only()/mutating()/destructive()` annotations. Tool names are short because Claude Code exposes them as `mcp__slurm__<name>`. Errors: `raise ToolError(str(SlurmMcpError))` → `E_CODE: message — fix: hint` (§9.1). `_meta` is static per tool (declared in `tools/list`); no per-call meta.
@@ -703,19 +703,30 @@ exit "$RC"
 
 Notes: the payload is started with `setsid` so `kill -- -pgid` reaches grandchildren. **Default behaviour (`child_signal` unset):** the USR1 warning is only recorded — a python/torch payload without a USR1 handler would otherwise die with rc 138 and be reported `FAILED` — and the payload runs until SLURM's TERM at the limit, which `wrap.sh` forwards as TERM; sacct then says `TIMEOUT`. **Opt-in (`child_signal="USR1"`, payload checkpoints on it):** the warning is forwarded; a payload that exits 0 after checkpointing is **not** requeued unless it touched `$SLURM_MCP_CTRL/requeue.requested` (avoids rerunning finished work); one that exits non-zero from the signal is requeued when `on_timeout=requeue` (which the server only accepts together with `child_signal` and `checkpoint_interval_h`, §3.2) — `scontrol requeue` requires the job to be requeueable, which the server guarantees by injecting `--requeue` whenever `on_timeout=requeue` (needed on TRACE where `JobRequeue=0`). `cause` in `status.json` is what the Monitor uses to upgrade a sacct `FAILED 138:0`/`143:0` near the limit to `TIMEOUT` (§5.3). On preemption with `GraceTime=0` the TERM handler may not get to run before SIGKILL; the Monitor never depends on it. Graceful cancel: `job_control` writes `cancel.requested` first, so the forwarded TERM is classified `cancel` and never triggers a requeue.
 
-### 7.2 `submit.sh` — idempotent sbatch
+### 7.2 `submit.sh` — idempotent sbatch, per attempt
 
 ```bash
 #!/bin/bash
-# slurm-mcp submit.sh v1.  Usage: submit.sh <ctrl_dir> <token> -- <sbatch args...> <script>
+# slurm-mcp submit.sh v2.  Usage: submit.sh <ctrl_dir> <token> -- <sbatch args...> <script>
 # Output: first line "JOBID <id>" or "ERR <rc>", then sbatch's stderr.  Always exits 0 (the caller parses the first line).
+# The recorded job id counts as OURS only while <ctrl>/token holds the token we were given.  A ctrl dir is named
+# after the handle (jobs/<handle>/a<n>) and handles restart at j1 whenever state.db is lost or recreated, so a
+# later attempt can land in a directory a previous one filled; adopting its id would report a long-finished job
+# as this attempt and reconcile the new handle against that job's sacct row.  Measured on the host path first
+# (design section 14.4), where the same shape reported a job COMPLETED that never ran.
 CTRL="$1"; TOKEN="$2"; shift 2; [ "${1:-}" = "--" ] && shift
 export SLURM_TIME_FORMAT=%s LC_ALL=C
+mine() { [ -s "$CTRL/jobid" ] && [ "$(cat "$CTRL/token" 2>/dev/null)" = "$TOKEN" ]; }
 [ -d "$CTRL" ] || { echo "ERR 2"; echo "no ctrl dir $CTRL"; exit 0; }
-if [ -s "$CTRL/jobid" ]; then echo "JOBID $(cat "$CTRL/jobid")"; exit 0; fi       # an earlier (lost) call already submitted
+if mine; then echo "JOBID $(cat "$CTRL/jobid")"; exit 0; fi       # an earlier (lost) call already submitted this attempt
 n=0; until mkdir "$CTRL/.submit.lock" 2>/dev/null; do n=$((n+1)); [ "$n" -ge 30 ] && { echo "ERR 3"; echo "lock timeout"; exit 0; }; sleep 1; done
 trap 'rmdir "$CTRL/.submit.lock" 2>/dev/null' EXIT
-if [ -s "$CTRL/jobid" ]; then echo "JOBID $(cat "$CTRL/jobid")"; exit 0; fi
+if mine; then echo "JOBID $(cat "$CTRL/jobid")"; exit 0; fi
+# A previous attempt left this directory behind: its id, exit status, heartbeat and control flags would all be
+# read as ours, so they go before the token that claims the directory.
+rm -f "$CTRL/jobid" "$CTRL/status.json" "$CTRL/heartbeat" "$CTRL/cancel.requested" \
+      "$CTRL/requeue.requested" "$CTRL/release" 2>/dev/null
+printf '%s\n' "$TOKEN" > "$CTRL/token.tmp.$$" && mv -f "$CTRL/token.tmp.$$" "$CTRL/token"
 for try in 1 2 3; do
   OUT=$(sbatch --parsable "$@" 2>"$CTRL/submit.err"); RC=$?
   if [ $RC -eq 0 ] && [ -n "$OUT" ]; then
@@ -729,6 +740,8 @@ echo "ERR $RC"; cat "$CTRL/submit.err"; exit 0
 ```
 
 The caller always passes `--comment=slurm-mcp:<handle>:<attempt>:<token>` and the script path `<ctrl_dir>/job.sbatch`, so the attempt is identifiable three ways: in the live queue by `%o` (Command) and `%k` (Comment — always visible in squeue/scontrol even where sacct does not store it), and in `sacct -o SubmitLine` on both clusters (TRACE `AccountingStoreFlags=(null)` stores no Comment; Bridges-2 stores it). `ERR 3` (lock held for 30 s) is **not** a failure: the holder may be inside `sbatch` on a busy controller (`MessageTimeout=200 s` on Bridges-2), so the caller treats it as `UNCONFIRMED` and the Monitor confirms from `%o`/`%k`/`jobid`/`SubmitLine`. Retrying only controller-timeout errors is safe because a job created by a timed-out `sbatch` is found by the recovery sweep and the duplicate is cancelled. The script never removes a lock it did not create; a stale lock is cleared only by the Monitor when it finalises the attempt (§5.2 step 9).
+
+The recorded id belongs to an **attempt**, not to a directory (v2). A ctrl dir is named after the handle and handles restart at `j1` whenever `state.db` is lost or recreated, so an existing `jobid` may be a previous attempt's; returning it made the server report a long-finished job as this attempt and reconcile the new handle against that job's `sacct` row. `jobid` therefore counts as ours only while `<ctrl>/token` holds the token we were passed, and otherwise that attempt's `jobid`, `status.json`, `heartbeat`, `cancel.requested`, `requeue.requested` and `release` are deleted before the token claims the directory. A genuine retry of the same attempt (a lost reply) matches the token and returns early, so it never clears the files of a job that is running. The one window left is a `submit.sh` killed between `sbatch` and the `jobid` write: the retry resubmits, as it did before v2, and §5.2 step 8 finds both ids, keeps the lower one and cancels the duplicate. Clearing a stale `status.json` in that window costs nothing, because `sacct` is authoritative for state and `wrap.sh` rewrites the file at its next phase change.
 
 ### 7.3 `alloc-agent.sh` — batch step of a reusable allocation
 
@@ -830,7 +843,7 @@ Knobs: `configure(placement=…)` fields of `PlacementPolicy` (§3.2); `configur
 
 ### 9.1 Error catalogue (errors.py)
 
-`E_AUTH, E_HOSTKEY, E_UNREACHABLE, E_SSH, E_CTLD_BUSY, E_SUBMIT_AMBIGUOUS, E_SUBMIT_FAILED, E_PARTITION, E_PARTITION_REQUIRED, E_ACCOUNT, E_QOS, E_QOS_MAXWALL, E_QOS_SIZE, E_QOS_POLICY, E_SUBMIT_LIMIT, E_NODE_CONFIG, E_GRES, E_MEM, E_DEPENDENCY, E_DEP_CROSS_CLUSTER, E_PERMISSION, E_SCRIPT, E_QUOTA, E_NO_TARGET, E_UNKNOWN_ID, E_NO_LOG_YET, E_ALLOC_NOT_READY, E_ALLOC_ENDED, E_CMD_TOO_LONG, E_TOO_MANY_FILES, E_TOO_MANY_BYTES, E_UPLOAD, E_CONFIRM_REQUIRED, E_PLAN_EXPIRED, E_INVALID_SPEC, E_HELPER, E_STATE` — each with a fixed `fix` template; the message is `f"{code}: {message} — fix: {fix}"`.
+`E_AUTH, E_HOSTKEY, E_UNREACHABLE, E_SSH, E_CTLD_BUSY, E_SUBMIT_AMBIGUOUS, E_SUBMIT_FAILED, E_PARTITION, E_PARTITION_REQUIRED, E_ACCOUNT, E_QOS, E_QOS_MAXWALL, E_QOS_SIZE, E_QOS_POLICY, E_SUBMIT_LIMIT, E_NODE_CONFIG, E_GRES, E_MEM, E_DEPENDENCY, E_DEP_CROSS_CLUSTER, E_PERMISSION, E_SCRIPT, E_QUOTA, E_NO_TARGET, E_UNKNOWN_ID, E_NO_LOG_YET, E_ALLOC_NOT_READY, E_ALLOC_ENDED, E_CMD_TOO_LONG, E_TOO_MANY_FILES, E_TOO_MANY_BYTES, E_UPLOAD, E_CONFIRM_REQUIRED, E_PLAN_EXPIRED, E_INVALID_SPEC, E_HELPER, E_STATE` and, for machines with no scheduler (§14), `E_NO_SCHEDULER, E_NO_GPU_FREE, E_LAUNCH_FAILED, E_LAUNCH_AMBIGUOUS` — each with a fixed `fix` template; the message is `f"{code}: {message} — fix: {fix}"`.
 
 ### 9.2 Matrix
 
@@ -938,3 +951,190 @@ Every item below changes a name, field, column, command string or documented beh
 16. **Quota / throttles / lab partition**: `::DF` queries `$HOME`, `remote_root`, `control_root`, `$PROJECT`, `$GROUP` and `profile.quota_paths`, rows carry the queried path; `clusters().quota` is a list with `role`; `PlacementPolicy.max_pending_per_target` defaults to `None` = discovered cap and means "hold locally" (new `JobState.QUEUED`, attempt `cause=queued`), never re-placement; new `PlacementPolicy.allow_self_preempt` and `target_overrides[*].allow_self_preempt`; `biosimmlab` disabled by default in the TRACE profile example. (§2.1, §3.1, §3.2, §6.1, §8)
 18. **Per-directory quotas (2026-09-02, measured on TRACE)**: `::DF` rows are de-duplicated by `(mount, kb_total, kb_used)`, **not** by mount alone, and the quota guard picks the row governing the *destination path* via the new `parse.df_row_for_path(rows, path)` (longest queried-path prefix). On TRACE's VAST-over-NFS mount `df -Pk $HOME` reports 932 TB at 1 % while `df -Pk /trace/group/biosimmlab` reports 3 TB at 74 %; collapsing them by mount kept the home view and made the §5.5 quota guard unconditionally pass for uploads to the group volume. (§5.5, §6.1)
 17. **File I/O without SFTP (2026-09-02, measured on Bridges-2)**: new `caps.login_sftp_ok`; every small-file operation of `SlurmClient` (write/mkdirs/ls/stat/deploy_helpers/ctrl-dir writes/`remote_write`) has an exec-channel implementation used when the login host refuses SFTP; bulk transfers extract tar on the login host after an SFTP put to the transfer host when the transfer host refuses exec (the PSC DTN does); the fake harness gains `login_sftp=False` and transfer-host `exec=False` modes. (§2.3, §5.1 step 6, §5.5, §6.1, §10)
+19. **Machines with no scheduler (new §14)**: `ClusterProfile.scheduler` (`slurm` | `none`) plus `gpus_exclude`/`max_gpus`; new package `host/` (`commands`, `parse`, `client.HostClient` subclassing `SlurmClient`, `gpus`, `runner.HostRunner`) and a fourth helper `host-launch.sh` (so `bundle_sha8` changes); `render.render_host_run`/`render_host_alloc_run`; `monitor.observe_host` + `run_host_tick`; `kv.host_devices.<name>` device claims; `attempts.slurm_id` holds a pid on such a host; four error codes (`E_NO_SCHEDULER`, `E_NO_GPU_FREE`, `E_LAUNCH_FAILED`, `E_LAUNCH_AMBIGUOUS`); `ClusterRow.scheduler/gpus_free/gpus_total`, `ClusterStatusResult.scheduler/machine/gpus`, `cluster_status(detail="gpus")`; CLI `host add`. No tool was added, renamed or removed, and no SLURM behaviour changed. (§14)
+20. **`submit.sh` v2 — the recorded job id is per attempt, not per directory** (§7.2): the `TOKEN` argument it has always taken is finally used. A ctrl dir is named after the handle and handles restart at `j1` when `state.db` is lost, so an existing `jobid` could belong to an earlier attempt; `submit.sh` returned it as this attempt's id, and the Monitor then reconciled the new handle against a long-finished job. It now treats `jobid` as its own only while `<ctrl>/token` matches, and otherwise clears that attempt's `jobid`, `status.json`, `heartbeat`, `cancel.requested`, `requeue.requested` and `release` before claiming the directory. Found on the host path (§14.4) where the same shape reported a job `COMPLETED` that never ran. `bundle_sha8` changes, so the helpers redeploy on the next submit. (§7.2, §13 of the host change)
+
+## 14. Machines with no scheduler (`scheduler="none"`)
+
+Status: **authoritative contract for the host path**, added after the two SLURM clusters. Everything in sections 1–13 that does not mention SLURM applies unchanged.
+
+A lab GPU box is not a cluster, and pretending otherwise would be wrong in both directions: it has no queue to wait in, no accounting to charge and no partitions to choose between — and nothing at all stopping two people from using the same GPU. What it shares with a cluster is everything *below* the scheduler: one SSH connection, the same file I/O, the same ledger, the same events, the same notifications. So a machine is a `ClusterProfile` with `scheduler="none"`, and only the scheduler layer is replaced.
+
+Worked example (the machine this was built against): `drc.lan.local.cmu.edu`, user `wxu`, four RTX 4000 Ada (20 GB each), 64 cores, 93 GB RAM, Ubuntu 24.04, CUDA 12.4, shared with lab members who log in and start training runs without telling anyone.
+
+### 14.1 Profile and registry
+
+```python
+scheduler: str = "slurm"          # slurm | none
+gpus_exclude: list[int] = []      # device indices slurm-mcp never picks (e.g. the one driving a display)
+max_gpus: int | None = None       # etiquette cap: never hold more than this many of the machine's GPUs at once
+```
+
+`validate()` refuses `default_partition`, `default_account`, `partition_groups`, `qos_map`, `no_mem_flag`, `su_rates`, `balance_command` and `balance_regex` on a `scheduler="none"` profile (they would be silently ignored), and refuses `gpus_exclude`/`max_gpus` on a SLURM one. `config.is_host(profile)` / `is_slurm(profile)` is the only test anywhere in the code; `ClusterRegistry.client()` is the one place the two client classes are chosen between. CLI: `slurm-mcp host add <name> --host H --user U [--remote-root P] [--gpus-exclude 0,3] [--max-gpus N]`, which is `cluster add --scheduler none`; `cluster list` shows the scheduler; `slurm-mcp test <name>` asks a machine about its GPUs instead of about SLURM.
+
+`host/client.py:HostClient` **subclasses** `slurm/client.py:SlurmClient`. That is deliberate: the exec/SFTP routing of §2.3, atomic writes, listings, bounded reads, helper deployment, path expansion and the per-command timeout are identical on a machine, and the cost of inheriting them is one paragraph of explanation instead of a second implementation to keep in step. `discover`, `tick`, `snapshot` and `cancel` are replaced; `submit`, `test_only`, `hold`, `release`, `requeue`, `update_dependency` and `show_job` raise `E_NO_SCHEDULER` naming what to use instead, so no code path can reach `sbatch` on a box that has none.
+
+### 14.2 Discovery (`host/commands.discovery`; cached 24 h in `kv.caps.<name>` like any cluster)
+
+One composite exec, `::SECTION`-framed, every section optional — a machine without `nvidia-smi` is a CPU host, not a failure:
+
+| Section | Command | Into caps |
+|---|---|---|
+| `::ENV` | `$HOME`, `$USER`, `hostname -f` (falling back to `hostname`), `date +%s`, `date +%z`, `id -gn`, `id -Gn` | `home, user, hostname, remote_now, tz_offset_s, group, groups` |
+| `::OS` | `uname -s/-r/-m` + `/etc/os-release` `PRETTY_NAME` | `os{kernel, release, arch, distro}` |
+| `::CPU` | `nproc`, `/proc/cpuinfo` `model name` | `cpu{count, model}` |
+| `::MEM` | `/proc/meminfo` MemTotal/MemAvailable/Swap\* | `mem{total_kb, available_kb, swap_*}` |
+| `::LOAD` | `/proc/loadavg`, `/proc/uptime` | `load{load_1, load_5, load_15, procs_*, uptime_s}` |
+| `::GPU` | `nvidia-smi --query-gpu=index,uuid,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,compute_mode,persistence_mode,driver_version,name --format=csv,noheader,nounits` | `gpus[]`, `gpu_count`, `driver_version` |
+| `::GPUPROC` | `nvidia-smi --query-compute-apps=pid,used_memory,gpu_uuid,process_name --format=csv,noheader,nounits` | `gpus[].processes[]`, joined by uuid |
+| `::PS` | `ps -eo pid=,user=,etimes=,args=` | the owner and age of each GPU process |
+| `::CUDA` | `nvcc --version`, `$CUDA_HOME`, `/usr/local/cuda*` | `cuda{nvcc, home, toolkits}` |
+| `::TOOLS` | `command -v` over `host.commands.TOOLS` | `tools{}` |
+| `::DF` | `df -Pk` over `$HOME`, `remote_root`, `control_root`, `quota_paths` | `df[]` with roles (§6.1) |
+| `::WHO` | `who` | `who[]` — who else is on the machine |
+| `::HELPER` | `cat <control_root>/bin/VERSION` | `helper_sha8` |
+
+`nvidia-smi` runs under `timeout 10` where `timeout` exists: a wedged driver must not hold a tick open. Both queries put the field that may contain a comma (`name`, `process_name`) **last** and the parsers split with a bounded `maxsplit`, so a device called `Tesla V100-SXM2, 32GB` shifts nothing. Every numeric field may come back `[N/A]`, `[Not Supported]` or `[Insufficient Permissions]` and parses to `None`; occupancy is therefore judged from the device's own `memory.used`, never by summing per-process figures the driver may refuse to give.
+
+The caps dict carries **every key a consumer already reads on a cluster** (`home, user, hostname, group, groups, remote_now, tz_offset_s, epoch_format, cmd_timeout_s, control_root, remote_root, tools, df, helper_sha8`), so transfers, the file tools and `run_command` need no branch, plus `scheduler="none"` and the machine keys above. The cluster-shaped keys are present and empty: `partitions={}`, `qos=[]`, `reservations=[]`, `su_balance=None`, `charges=False`, `slurm_version=None`, `pending_cap=None`. **`partitions={}` is what keeps a machine out of automatic placement**: `placer.candidates()` iterates partitions, so a machine contributes none and is used only when named. `cmd_timeout_s` is `profile.cmd_timeout_s or 120` — there is no `MessageTimeout` to derive it from.
+
+### 14.3 Tick and snapshot (`host/commands.tick`, `HostClient.tick`)
+
+One composite exec per tick, cheaper than a cluster's (no `squeue`, no `sacct`):
+
+- `::NOW` — `date +%s` and `hostname -s`: the machine's own clock (design rule 5).
+- `::PIDS` — `kill -0 <pid>` per tracked pid, printing `alive` or `gone`. A shell builtin, not `ps -o`, so it works where procps does not.
+- `::FILES` — the section the cluster tick already reads (`status.json`, `heartbeat`, `progress.json`) plus `pid`.
+- `::CMDS` — the allocation command `rc` files, byte for byte as §6.2.
+- `::GPU`/`::GPUPROC`/`::PS` — the device view, which doubles as the load snapshot: the tick publishes it as `snapshot.<name>`, so `cluster_status` and the next placement decision read a view at most one tick old without opening another connection.
+
+An oversized tick splits the file sections into further execs exactly as §6.2 does; the first exec always carries `::NOW` and `::PIDS`. A probe without `::END` is discarded whole (`IncompleteProbe`). Unlike a cluster tick there is no query whose non-zero rc invalidates the probe, because every section here may legitimately be empty; `healthy` means the machine answered with a clock line.
+
+### 14.4 Launch (`render.render_host_run`, `helpers/host-launch.sh`, `host/runner.py`)
+
+Steps 1–4 of §5.1 are unchanged (spec validation, paths, inputs, helper deploy). Steps 5–7 become:
+
+5. **Devices, not placement.** `host.gpus.select()` picks `resources.gpus` devices (§14.7). Not enough free ⇒ the job is held in *our* ledger as `QUEUED{why}` with the occupants named, exactly as a cluster job is held by a pending cap.
+
+6. **Render.** `env.sh` as §6.3 plus `CUDA_VISIBLE_DEVICES=<chosen>` (set to the empty string for a CPU job, so it cannot grab an idle device by accident), `user_body.sh` unchanged, `spec.json` with `gpu_devices`, and `run.sh` in place of `job.sbatch`:
+
+```
+#!/bin/bash
+# slurm-mcp handle=<handle> attempt=<n> token=<token> rendered=<iso>
+printf '%s\n' "$$" > <ctrl>/pid.tmp.$$ && mv -f <ctrl>/pid.tmp.$$ <ctrl>/pid
+source <ctrl>/env.sh
+cd <workdir> || exit 97
+<bin>/wrap.sh <ctrl> -- bash <ctrl>/user_body.sh &            # or `bash <ctrl>/user_body.sh &` when wrap=False
+W=$!
+relay() { INTR=1; kill -s "$1" "$W" 2>/dev/null; }
+trap 'relay TERM' TERM ; trap 'relay USR1' USR1 ; trap 'relay INT' INT
+if [ "${SLURM_MCP_TIMELIMIT_S:-0}" -gt 0 ]; then               # a machine has no scheduler to enforce `time`
+  WARN=$(( SLURM_MCP_TIMELIMIT_S - ${SLURM_MCP_GRACE:-120} )) ; [ "$WARN" -lt 1 ] && WARN=1
+  ( sleep "$WARN"; kill -s USR1 "$W"; sleep "${SLURM_MCP_GRACE:-120}"; kill -s TERM "$W" ) & WD=$!
+fi
+wait "$W"; RC=$?
+while [ -n "${INTR:-}" ] && [ "$RC" -gt 128 ]; do INTR=""; PREV=$RC; wait "$W"; RC=$?; [ "$RC" -eq 127 ] && RC=$PREV; done
+[ -n "${WD:-}" ] && kill "$WD" 2>/dev/null
+exit "$RC"
+```
+
+   Three things here are load-bearing. **The watchdog sends the two signals SLURM would** — `USR1` at the limit minus grace, `TERM` at the limit — so `wrap.sh`'s existing classification reports `TIMEOUT` instead of `FAILED` and nothing downstream knows the difference. **`run.sh` relays signals** because `setsid` is not everywhere (BusyBox images, MSYS): without it a `kill` reaches `run.sh` alone, and a plain `wait`ing shell dies without passing anything on, orphaning the payload and leaving the job RUNNING for ever. **The re-wait** (the §7.1 patch) keeps `run.sh` alive until the wrapper has written its exit status, so a live pid means a live job. An allocation's `run.sh` is the same shape with `alloc-agent.sh` as the payload and a watchdog that writes the `release` file instead of signalling, so the agent stops its commands and exits cleanly.
+
+7. **`UNCONFIRMED` before the side effect, then `host-launch.sh`.** The attempt moves to `UNCONFIRMED` *before* the launcher runs, so `INTENT` always means "nothing was started". `attempts.slurm_id` holds the **pid**: every reader of that column treats it as an opaque id for the thing that runs, and on a machine that is exactly what a pid is. `ok` ⇒ attempt `ACTIVE`, job `RUNNING` (no PENDING phase exists), devices claimed, events `submitted` + `started`. `err` ⇒ `E_LAUNCH_FAILED`. Anything else is **ambiguous**, never a failure: the attempt stays `UNCONFIRMED` and the next tick confirms it from the pid file.
+
+```bash
+#!/bin/bash
+# slurm-mcp host-launch.sh v1 — starts a job on a machine with no scheduler (design section 14.4).
+# Usage: host-launch.sh <ctrl_dir> <token> -- <run script>
+# Output: first line "PID <pid>" or "ERR <rc>", then any diagnostics.  Always exits 0 (the caller parses line 1).
+# Idempotent, like submit.sh: the pid file is the record of "the payload was started", but it counts as OURS only
+# while <ctrl>/token holds the token we were given. A second call for the same attempt returns that pid and starts
+# nothing, so a reply lost to a dropped connection can never run the payload twice; a call for a *different*
+# attempt in a reused directory (handles restart at j1 when state.db is lost, and the ctrl dir is named after the
+# handle) clears the previous attempt's files instead of adopting its long-finished pid and status.
+# <run script> writes its own $$ into <ctrl>/pid as its first action, because `setsid prog` forks when the caller
+# is already a process-group leader and then $! names setsid, not the payload.
+# Env: SLURM_MCP_STDOUT / SLURM_MCP_STDERR (append targets; default <ctrl>/stdout, stderr merged into stdout).
+CTRL="$1"; TOKEN="$2"; shift 2; [ "${1:-}" = "--" ] && shift
+RUN="${1:-}"
+export LC_ALL=C
+mine() { [ -s "$CTRL/pid" ] && [ "$(cat "$CTRL/token" 2>/dev/null)" = "$TOKEN" ]; }
+[ -d "$CTRL" ] || { echo "ERR 2"; echo "no ctrl dir $CTRL"; exit 0; }
+if mine; then echo "PID $(cat "$CTRL/pid")"; echo "already launched"; exit 0; fi
+n=0; until mkdir "$CTRL/.launch.lock" 2>/dev/null; do n=$((n+1)); [ "$n" -ge 30 ] && { echo "ERR 3"; echo "lock timeout"; exit 0; }; sleep 1; done
+trap 'rmdir "$CTRL/.launch.lock" 2>/dev/null' EXIT
+if mine; then echo "PID $(cat "$CTRL/pid")"; echo "already launched"; exit 0; fi
+[ -r "$RUN" ] || { echo "ERR 4"; echo "no run script $RUN"; exit 0; }
+OUT="${SLURM_MCP_STDOUT:-$CTRL/stdout}"; ERR="${SLURM_MCP_STDERR:-}"
+mkdir -p "$(dirname "$OUT")" 2>/dev/null
+[ -n "$ERR" ] && mkdir -p "$(dirname "$ERR")" 2>/dev/null
+# A previous attempt left this directory behind: its pid, exit status, heartbeat and cancel flag would all be
+# read as ours, so they go before the token that claims the directory.
+rm -f "$CTRL/pid" "$CTRL/status.json" "$CTRL/jobid" "$CTRL/heartbeat" "$CTRL/cancel.requested" \
+      "$CTRL/requeue.requested" "$CTRL/release" 2>/dev/null
+printf '%s\n' "$TOKEN" > "$CTRL/token.tmp.$$" && mv -f "$CTRL/token.tmp.$$" "$CTRL/token"
+LAUNCH=cat; command -v setsid >/dev/null 2>&1 && LAUNCH=setsid
+if [ -n "$ERR" ]; then
+  if [ "$LAUNCH" = setsid ]; then setsid bash "$RUN" >> "$OUT" 2>> "$ERR" < /dev/null &
+  else nohup bash "$RUN" >> "$OUT" 2>> "$ERR" < /dev/null & fi
+else
+  if [ "$LAUNCH" = setsid ]; then setsid bash "$RUN" >> "$OUT" 2>&1 < /dev/null &
+  else nohup bash "$RUN" >> "$OUT" 2>&1 < /dev/null & fi
+fi
+SHPID=$!
+disown "$SHPID" 2>/dev/null
+# the run script records its own pid; wait up to 10 s for it (a slow NFS mkdir, a loaded machine)
+n=0; while [ "$n" -lt 100 ]; do [ -s "$CTRL/pid" ] && break; sleep 0.1; n=$((n+1)); done
+if [ -s "$CTRL/pid" ]; then echo "PID $(cat "$CTRL/pid")"; exit 0; fi
+# it may still come up, so record what we started and let the monitor confirm from status.json
+printf '%s\n' "$SHPID" > "$CTRL/pid.tmp.$$" && mv -f "$CTRL/pid.tmp.$$" "$CTRL/pid"
+echo "PID $SHPID"; echo "run script wrote no pid file within 10s; reporting the launcher pid"
+exit 0
+```
+
+The pid file is the record of "the payload was started", and a second call returns it without starting anything again. That record is keyed by the attempt's **token**, not by the directory: a ctrl dir is named after the handle (`jobs/j17/a1`), and handles restart at `j1` when `state.db` is lost or recreated, so a later attempt can land in a directory a previous one filled. Measured on drc (2026-09-12): the launcher read the earlier attempt's pid, answered "already launched", and the next tick read the earlier attempt's `status.json` and reported the new job `COMPLETED` without it ever running — a wrong answer with no error anywhere. So the launcher treats the pid as its own only while `<ctrl>/token` matches, and otherwise deletes the stale `pid`, `status.json`, `jobid`, `heartbeat`, `cancel.requested`, `requeue.requested` and `release` before claiming the directory. `submit.sh` had the same shape and now does the same thing (§7.2, v2): there the stale file is `jobid`, and a reused ctrl dir would have made the server adopt a long-finished SLURM job as the new attempt and then reconcile the new handle against that job's `sacct` row. `run.sh` writes its own `$$` because `setsid prog` forks when the caller is already a process-group leader, which would make the launcher's `$!` name `setsid` rather than the payload.
+
+### 14.5 Reconciliation and cancel (`monitor.observe_host`, pure)
+
+Same vocabulary as §5.2: one evidence set in, one `Outcome` out, one event per transition. The evidence is `status.json`, the heartbeat and the pid, and the rules are applied in this order:
+
+1. `status.json.phase == "exited"` ⇒ `classify_helper` (§5.2 step 3, unchanged): rc 0 ⇒ `COMPLETED`, `cause=timeout` ⇒ `TIMEOUT`, `cause=cancel` ⇒ `CANCELLED`, else `FAILED`, `source="helper"`. An allocation agent exiting 0 on release is `COMPLETED`, not a failure.
+2. **The pid is gone** ⇒ after `HOST_STALE_TICKS_LOST` = 2 consecutive ticks: `CANCELLED` when we asked for it, else `LOST` + `needs_attention{why:"vanished"}`. This is checked **before** the "still running" phases, because a wrapper killed with SIGKILL (or a machine that rebooted) leaves a `status.json` saying `running` for ever: liveness decides whether a job is alive, `status.json` only decides how it ended.
+3. `phase in (ready, running, signaled)` ⇒ `RUNNING` (the first sighting emits `started`), heartbeat recorded, `needs_attention{heartbeat_stale}` once after 900 s, `alloc_ready` once for an allocation, `alloc_expiring` 10 minutes before the end.
+4. Alive with no status yet ⇒ `last_seen_ts` only.
+
+Every terminal outcome releases the device claim in the same fenced write, and an allocation's outstanding commands are aborted. Cancel follows §4: `cancel.requested` is written **before** the signal (that file is how `wrap.sh` tells a cancel from a time limit), then TERM to the process group (`kill -s TERM -- -<pid>`, falling back to the bare pid when there is no group), and at `cancel_hard_ts` a tick that still sees the pid sends KILL and records `needs_attention{why:"cancel_grace"}`. `job_control(hold|release|requeue)` on a machine is refused per id with `E_NO_SCHEDULER` — partial failures are not errors, so one machine job among ten cluster jobs does not fail the call.
+
+The tick also settles `UNCONFIRMED` attempts from the pid file and gives up after the §5.2 deadline with `needs_attention{why:"submit_unconfirmed"}` plus `rm -rf <ctrl>/.launch.lock`. Claims whose handle is no longer live are pruned every tick, so a crashed job cannot hold a device for ever.
+
+### 14.6 Allocations (`alloc.py` + `host/runner.py`)
+
+Identical to §5.7 with the sleeper job removed: there is nothing to queue for, so `alloc-agent.sh` is started directly over SSH by the same `host-launch.sh`, with `CUDA_VISIBLE_DEVICES` pinned to the devices it was given. `alloc_run`, the `NNN.sh` / `NNN.bg.sh` file queue, the `<base>.kill` files, `job_logs('a3.c2')` and the `cmd_done` events are unchanged — the agent does not know what started it. `allocate` returns `state=RUNNING` immediately (and says so in `next`) instead of pointing at `alloc_ready`. `release` writes the `release` file and then TERMs the agent as a backstop; `hours` is enforced by the watchdog writing that same file.
+
+### 14.7 Device arbitration (`host/gpus.py`)
+
+Nothing on a machine enforces who may use which GPU, so this is etiquette — and the etiquette has to be legible. A device is **occupied** when another user's compute process is on it, when more than `FREE_MEM_MB` = 512 MiB is resident (a threshold, not zero: a console or the persistence daemon holds a few hundred MiB, and drc's device 3 drives a display), when utilisation is above `FREE_UTIL_PCT` = 15 %, when its compute mode is `Prohibited`, when `gpus_exclude` lists it, or when a live handle in this ledger holds it. Selection takes the emptiest free devices, lowest index first, subject to `gpu_types` (a case-insensitive substring of the device name) and `max_gpus`.
+
+Claims live in `kv.host_devices.<name>` = `{handle: [index, ...]}`, written in the same fenced transaction as the state change that earns them and pruned to live handles every tick. They are a claim, not a lock: the truth is what `nvidia-smi` reports, which is why occupancy is always re-read, and why a refusal names the occupant. `"GPU 1 in use by chaneuis's python (pid 318244, 17.0 GB); GPU 2 …"` is the difference between a usable tool and a shrug.
+
+### 14.8 What a machine does not do
+
+| Thing | On a machine | Why |
+|---|---|---|
+| `plan_job` | `E_NO_SCHEDULER` naming `cluster_status(detail='gpus')` and `submit_job` | nothing to rank: no queue, no wait to estimate, no SUs to price |
+| automatic placement | never a candidate (`partitions={}`); name the machine to use it | a machine and a cluster are not comparable offers, and comparing them would need a wait estimate a machine cannot give |
+| `rebalance` | machines are filtered out of the candidate rows | there is no queue to move a job out of |
+| `hold` / `release` / `requeue` | `E_NO_SCHEDULER` per id | nothing queues; cancel and submit again |
+| `on_timeout="requeue"` | warned at submit; the job is stopped and reported `TIMEOUT` | no scheduler to requeue it |
+| `array`, `depends_on`, `resources.nodes > 1` | warned at submit, then ignored | one machine, one process |
+| SU accounting, QOS, reservations, preemption | absent (`su_balance=None`, `charges=False`) | nothing charges and nothing preempts |
+
+Everything else works unchanged: `run_command`, `remote_ls`/`remote_read`/`remote_write`, `upload`/`download`/`collect_results`, `list_jobs`, `job_status`, `job_logs`, `job_control(cancel|signal)`, `wait_for_events`, the notifier, `configure`, the monitor lease and restart recovery.
+
+### 14.9 Tool surface
+
+No new tools — still 20. The deltas: `clusters()` rows gain `scheduler`, `gpus_free`, `gpus_total`; `cluster_status` gains `detail="gpus"` (the default on a machine) and returns `machine{}` plus `gpus[]` with per-device `free`/`held_by`/`why_busy`/`processes[]` instead of partitions; `submit_job`/`allocate` accept a machine as `job.cluster`/`cluster` and report a pid in `slurm_id`; four error codes are added (`E_NO_SCHEDULER`, `E_NO_GPU_FREE`, `E_LAUNCH_FAILED`, `E_LAUNCH_AMBIGUOUS`). Event kinds are unchanged; payloads gain `pid`, `gpu_devices`, `cuda_visible_devices` and `scheduler` where they apply.
+
+### 14.10 Testing
+
+`tests/fakehost/` is a stub `nvidia-smi` driven by a JSON state file (devices with their memory and utilisation, compute apps, or a wedged driver), and `sshd_harness.fake_host()` serves it over the same in-process SSH server as the fake cluster — with **no SLURM binary on PATH**, so any code path that reaches for `sbatch` fails the test. `tests/fixtures/drc/` holds the parser goldens. Unit: `test_host_commands` (the exact strings), `test_host_parse` (the goldens and every `[N/A]` shape), `test_host_gpus` (the arbitration table), `test_host_observe` (the state machine, including "liveness beats a stale status file"), `test_host_runner` (output paths and the warnings a machine owes a spec it cannot honour). Bash (`tests/bash/test_helpers.sh`, real bash): `launch_ok`, `launch_idempotent` (the payload runs once), `launch_stdout_stderr`, `launch_err2_no_ctrl`, `launch_err4_no_run`, `launch_no_pidfile`. Contract (`test_tool_contracts`): the phase-2 tools validate against their output schema on a machine too, and `plan_job` there is a coded error. Scenario (`test_host_e2e`): discovery; status with another user's process visible; submit → `RUNNING` → `COMPLETED` through the real wrapper; `CUDA_VISIBLE_DEVICES` pinned to a device that was actually free; a job held `QUEUED` until devices free up; `max_gpus` holding a second job back; a request for more GPUs than exist failing instead of waiting; a failing payload; cancel freeing the device; an allocation with commands on it; `collect_results`; a machine with no driver at all; the refusals; a lost launch reply confirmed rather than relaunched; and, with a cluster configured alongside, that automatic placement never picks the machine.

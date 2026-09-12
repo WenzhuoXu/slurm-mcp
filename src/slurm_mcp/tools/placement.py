@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 from .. import _mcp
 from .._mcp import Context, MCPServer
+from ..config import is_host
 from ..errors import err
 from ..models import JobSpec, PlanResult, RebalanceProposal, RebalanceResult
 from ..placer import apply_estimate, enrich_options, rank, recommended, resolve_explicit
@@ -50,6 +51,23 @@ async def plan_job(service: Any, job: JobSpec | dict, placement: Any = "auto", m
                    progress: Any = None) -> PlanResult:
     """Section 4 ``plan_job``: rank targets, price them, and estimate the top few with ``--test-only``."""
     spec = job if isinstance(job, JobSpec) else JobSpec.model_validate(job)
+    # A machine has no queue, so there is nothing to rank and nothing to estimate. Say that, rather than
+    # returning an empty options list that reads like "no feasible target anywhere" (design section 14.8).
+    if spec.cluster and is_host(service.profile(spec.cluster)):
+        raise err("E_NO_SCHEDULER", f"{spec.cluster} is a plain machine, so there is no queue to rank",
+                  cluster=spec.cluster,
+                  fix=f"cluster_status('{spec.cluster}', detail='gpus') shows which devices are free, then "
+                      f"submit_job(job=...) runs it there straight away")
+    if not spec.cluster:
+        machines = [n for n in service.registry.names() if is_host(service.profile(n))]
+        clusters = [n for n in service.registry.names() if not is_host(service.profile(n))]
+        if machines and not clusters:
+            raise err("E_NO_SCHEDULER",
+                      "the only configured host" + ("s are " if len(machines) > 1 else " is ")
+                      + ", ".join(machines) + ", which " + ("have" if len(machines) > 1 else "has")
+                      + " no queue to rank", cluster=machines[0],
+                      fix=f"cluster_status('{machines[0]}', detail='gpus') shows which devices are free, then "
+                          f"submit_job(job={{..., 'cluster': '{machines[0]}'}}) runs it there straight away")
     ctx = await _planning_context(service, spec)
     options = rank(spec, ctx["caps"], ctx["snapshots"], ctx["profiles"], ctx["policy"],
                    my_running=ctx["running"], my_pending=ctx["pending"], target_stats=ctx["stats"],
@@ -84,6 +102,9 @@ async def rebalance(service: Any, ids: list[str] | None = None, dry_run: bool = 
     gain_needed = float(min_gain_h if min_gain_h is not None else rp.min_gain_h) + float(rp.hysteresis_h)
     store = service.store
     rows = await store.read(lambda c: store.list_jobs(c, states=[JobState.SUBMITTED], kind="job"))
+    # A machine never has SUBMITTED rows (its jobs go straight to RUNNING), but a QUEUED-then-started job could
+    # race one in; filter by scheduler so rebalancing stays a cluster-only idea (design section 14.8).
+    rows = [r for r in rows if not is_host(service.profile(r["cluster"]))]
     if ids:
         wanted = set(ids)
         rows = [r for r in rows if r["handle"] in wanted]
@@ -145,8 +166,13 @@ async def rebalance(service: Any, ids: list[str] | None = None, dry_run: bool = 
 # --- helpers ------------------------------------------------------------------------------------------------
 
 async def _planning_context(service: Any, spec: JobSpec) -> dict[str, Any]:
-    """Caps, snapshots, my running/pending counts, wait history, target stats and cluster clocks."""
-    names = [spec.cluster] if spec.cluster else list(service.registry.names())
+    """Caps, snapshots, my running/pending counts, wait history, target stats and cluster clocks.
+
+    Plain machines are left out: they have no partitions, so they would contribute no candidates anyway, and
+    probing them would cost an SSH round trip per machine for nothing (design section 14.8).
+    """
+    names = [spec.cluster] if spec.cluster else [n for n in service.registry.names()
+                                                 if not is_host(service.profile(n))]
     caps: dict[str, Any] = {}
     snapshots: dict[str, Any] = {}
     now: dict[str, Any] = {}

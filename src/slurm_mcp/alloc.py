@@ -20,6 +20,7 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .config import is_host
 from .errors import SlurmMcpError, err
 from .models import AllocRunResult, JobSpec, Resources, SubmitResult
 from .slurm.states import CmdState, JobState
@@ -73,6 +74,14 @@ class AllocManager:
             async def submit_cb(message: str) -> None:
                 await _call(progress, 0.5, message)
         result = await submitter.await_result(handle, wait_s=wait_s, progress_cb=submit_cb)
+        if is_host(self.service.profile(cluster)):
+            # No queue and no charge: the agent is already on the machine, holding the devices it was given.
+            devices = (await self.service.device_claims(cluster)).get(handle) or []
+            where = f" on GPU {','.join(str(d) for d in devices)}" if devices else ""
+            result.summary = (f"allocation {handle} on {cluster}{where} for {hours:g} h; state {result.state}")
+            result.next = (f"alloc_run('{handle}', '<command>')" if str(result.state) == "RUNNING"
+                           else f"wait_for_events(kinds=['alloc_ready'], job_ids=['{handle}'])")
+            return result
         charge = _charge_note(caps, partition or (result.target or "").split(":", 1)[-1], hours)
         result.summary = (f"allocation {handle} on {cluster} for {hours:g} h" + charge
                           + f"; state {result.state}")
@@ -151,13 +160,22 @@ class AllocManager:
         return True
 
     async def release(self, alloc_id: str) -> bool:
-        """Write ``release`` (the agent exits cleanly), then ``scancel`` the job (sections 4, 5.7)."""
+        """Write ``release`` (the agent exits cleanly), then ``scancel`` the job (sections 4, 5.7).
+
+        On a machine with no scheduler there is nothing to cancel: the release file stops the agent, and the
+        devices it held are freed by the Monitor when it sees the agent gone (section 14.6).
+        """
         job = await self._alloc_row(alloc_id)
         client = self._client(job["cluster"])
         try:
             await client.write_file(f"{job.get('ctrl_dir')}/release", "")
         except Exception as e:                       # the node may already be gone; scancel still applies
             log.info("release file for %s: %s", alloc_id, e)
+        if is_host(self.service.profile(job["cluster"])):
+            if job.get("slurm_id"):
+                # the agent polls `release` once a second; TERM is the backstop for one that is wedged
+                await client.signal_job(job.get("ctrl_dir") or ".", job["slurm_id"], "TERM", mark_cancel=True)
+            return True
         if job.get("slurm_id"):
             await client.cancel([job["slurm_id"]])
         return True

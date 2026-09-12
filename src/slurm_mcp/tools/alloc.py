@@ -24,7 +24,10 @@ ALLOCATE_DESC = (
     "idle_release_min > 0 makes the allocation end itself after that many idle minutes so it stops charging. "
     "Returns handle a<N>; the alloc_ready event fires when the node is actually yours (that can take as long "
     "as any queue wait). Costs whatever the partition charges for the WHOLE reserved window, not just the "
-    "time you use, so prefer short windows and idle_release_min on a charging cluster."
+    "time you use, so prefer short windows and idle_release_min on a charging cluster. "
+    "On a plain machine (no scheduler) nothing queues and nothing is charged: the agent starts at once on GPUs "
+    "nobody else is using and state comes back RUNNING, with hours the window after which it gives the devices "
+    "back. Other people share that machine, so hold no more than you need."
 )
 ALLOC_RUN_DESC = (
     "Run a command on an existing allocation's node. Foreground (default) queues it, waits up to wait_s "

@@ -354,7 +354,8 @@ class TrackedCounts(BaseModel):
     running: int = 0
 
 
-QuotaRole = Literal["home", "remote_root", "control_root", "project", "group", "upload_root"]
+QuotaRole = Literal["home", "remote_root", "control_root", "project", "group", "upload_root", "other"]
+Scheduler = Literal["slurm", "none"]
 
 
 class QuotaRow(BaseModel):
@@ -367,6 +368,7 @@ class QuotaRow(BaseModel):
 class ClusterRow(BaseModel):
     name: str
     host: str
+    scheduler: Scheduler = "slurm"      # "none" = a plain machine: no queue, no SUs, GPUs held by etiquette
     transfer_host: Optional[str] = None
     connected: bool = False
     auth_failed: bool = False
@@ -374,6 +376,8 @@ class ClusterRow(BaseModel):
     last_tick_age_s: Optional[float] = None
     tracked_jobs: TrackedCounts = Field(default_factory=TrackedCounts)
     su_balance: Optional[float] = None
+    gpus_free: Optional[int] = None     # machines only: devices nothing is using right now
+    gpus_total: Optional[int] = None
     quota: list[QuotaRow] = Field(default_factory=list)
     monitor: str = "none"          # "self" | "held by pid N" | "lost to pid N" | "none"
     warnings: list[str] = Field(default_factory=list)
@@ -458,8 +462,60 @@ class TargetRow(BaseModel):
     max_running: Optional[int] = None
 
 
+# --- machines with no scheduler (design section 14) ----------------------------------------------
+
+class GpuProcRow(BaseModel):
+    """One compute process holding a device. ``user``/``elapsed_s`` need ``ps``; ``used_gb`` needs a driver
+    willing to account per process, which it often is not (then it is null and the device total is what counts)."""
+
+    pid: int
+    user: Optional[str] = None
+    used_gb: Optional[float] = None
+    elapsed_s: Optional[int] = None
+    command: Optional[str] = None
+
+
+class GpuRow(BaseModel):
+    index: int
+    name: Optional[str] = None
+    mem_total_gb: Optional[float] = None
+    mem_used_gb: Optional[float] = None
+    util_pct: Optional[float] = None
+    temp_c: Optional[float] = None
+    power_w: Optional[float] = None
+    free: bool = False                  # nothing we can see is using it and nothing in the ledger holds it
+    held_by: Optional[str] = None       # handle of the job or allocation this server gave it to
+    why_busy: Optional[str] = None      # why it is not free, in words
+    processes: list[GpuProcRow] = Field(default_factory=list)
+
+
+class MachineInfo(BaseModel):
+    """What a plain machine is, as opposed to what a cluster offers."""
+
+    hostname: Optional[str] = None
+    distro: Optional[str] = None
+    kernel: Optional[str] = None
+    cpu_model: Optional[str] = None
+    cpu_count: Optional[int] = None
+    mem_total_gb: Optional[float] = None
+    mem_available_gb: Optional[float] = None
+    load_1: Optional[float] = None
+    load_5: Optional[float] = None
+    load_15: Optional[float] = None
+    uptime_h: Optional[float] = None
+    driver_version: Optional[str] = None
+    cuda_version: Optional[str] = None          # what `nvcc --version` says, when nvcc is on PATH at all
+    cuda_toolkits: list[str] = Field(default_factory=list)   # /usr/local/cuda* — what a conda/pip torch links to
+    gpus_free: int = 0
+    gpus_total: int = 0
+    other_users: list[str] = Field(default_factory=list)   # logged in or holding a GPU, and not you
+    max_gpus: Optional[int] = None                         # the profile's etiquette cap, when set
+    gpus_excluded: list[int] = Field(default_factory=list)
+
+
 class ClusterStatusResult(Result):
     cluster: str
+    scheduler: Scheduler = "slurm"
     partitions: list[PartitionInfo] = Field(default_factory=list)
     su_balance: Optional[float] = None
     quota: list[QuotaRow] = Field(default_factory=list)
@@ -470,6 +526,8 @@ class ClusterStatusResult(Result):
     queue: Optional[list[QueueRow]] = None
     targets: Optional[list[TargetRow]] = None
     config: Optional[dict[str, Any]] = None
+    machine: Optional[MachineInfo] = None        # scheduler="none" only
+    gpus: Optional[list[GpuRow]] = None          # scheduler="none" only
 
 
 class RunCommandResult(Result):
@@ -837,7 +895,8 @@ __all__ = [
     "ON_TIMEOUT_REQUEUE_MSG", "ON_TIMEOUT_REQUEUE_FIX", "OBJECTIVE_SU_TO_HOURS", "DEFAULT_TOAST_KINDS",
     "signal_number", "parse_input",
     "Resources", "InputSpec", "JobSpec", "Target", "PlacementPolicy", "RebalancePolicy", "NotifyPolicy",
-    "Result", "TrackedCounts", "QuotaRow", "ClusterRow", "ClustersResult", "NodeCounts", "GresCount", "MyJobs",
+    "Result", "TrackedCounts", "QuotaRow", "QuotaRole", "Scheduler", "ClusterRow", "ClustersResult",
+    "NodeCounts", "GresCount", "MyJobs", "GpuProcRow", "GpuRow", "MachineInfo",
     "PartitionLimits", "Charge", "PartitionInfo", "ReservationRow", "QueueRow", "TargetRow",
     "ClusterStatusResult", "RunCommandResult", "Renamed", "TransferResult", "ListingEntry", "ListingResult",
     "ReadResult", "WriteResult", "PlanOption", "PlanResult", "Uploads", "SubmitResult", "JobRow",

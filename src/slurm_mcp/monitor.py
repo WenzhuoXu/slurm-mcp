@@ -9,6 +9,10 @@ Layout:
   hold``, ``wait_history`` rows, ...) the orchestrator must run. It touches neither SSH nor SQLite, so every
   row of the table is unit-testable; ``transition()`` from ``slurm/states.py`` guards every state change and
   events are produced once per transition.
+* :func:`observe_host` is the same pure step for a machine with no scheduler (design section 14.5). There is no
+  queue to read, so the evidence is different -- ``status.json`` from ``wrap.sh``, the heartbeat, and whether the
+  pid is still alive -- but the vocabulary is identical: the same ``Outcome``, the same ``JobState``s, the same
+  events, so ``job_status``, ``wait_for_events`` and the notifier cannot tell a machine's job from a cluster's.
 * :class:`Monitor` owns one asyncio task per cluster (section 5.2 cadence: ``profile.poll`` base/min/max,
   +-10 % jitter, ``kick()`` within 5 s, backoff 30 s -> 5 min with ``cluster_unreachable``/``cluster_recovered``),
   renews the lease inside ``BEGIN IMMEDIATE`` before every tick (``LeaseLost`` stops it and the Service records
@@ -35,7 +39,10 @@ from typing import Any, Callable, Iterable, Mapping
 import asyncssh
 
 from .clock import parse_duration
+from .config import is_host
 from .errors import SlurmMcpError
+from .host import HOST_PARTITION
+from .host import gpus as host_gpus
 from .models import SIGNAL_NUMBERS, JobSpec, Target, parse_input
 from .render import expand_pattern
 from .slurm.client import TickFailed
@@ -603,6 +610,176 @@ def apply_observation(job_row: Mapping[str, Any], attempt_row: Mapping[str, Any]
     return out
 
 
+# --- the pure per-job step for a machine with no scheduler (design section 14.5) ------------------------------
+
+HOST_STALE_TICKS_LOST = 2        # a pid gone with no exit status: confirmed over two ticks, never one
+HOST_AGENT_PHASES = ("ready", "running", "signaled")
+
+
+def observe_host(job_row: Mapping[str, Any], entry: Mapping[str, Any] | None, alive: bool | None, now: int,
+                 spec: JobSpec | None = None, *, prior_kinds: Iterable[str] = (), observed_late: bool = False,
+                 ) -> Outcome:
+    """Reconcile one job on a machine against this tick (design section 14.5).
+
+    Pure, like :func:`apply_observation`, and deliberately in the same vocabulary. The evidence is what a machine
+    can offer instead of a queue:
+
+    * ``entry`` -- the control directory as the ``::FILES`` section read it: ``status.json`` (written by
+      ``wrap.sh`` for a job and by ``alloc-agent.sh`` for an allocation), ``heartbeat``, ``pid``, ``progress.json``.
+    * ``alive`` -- whether that pid still exists (``::PIDS``), or None when it was not probed.
+
+    ``status.json`` is authoritative for a finished job, exactly as ``sacct`` is on a cluster: it carries the exit
+    code and the cause, so TIMEOUT and CANCELLED are told apart from FAILED by the same
+    :func:`classify_helper` the SLURM path uses. A pid that disappears **without** writing one is the machine
+    equivalent of a job vanishing from the queue: it takes two ticks to conclude, and the conclusion is
+    ``CANCELLED`` when we asked for it and ``LOST`` when nobody did.
+    """
+    job = dict(job_row)
+    out = Outcome()
+    handle = str(job.get("handle"))
+    cluster = job.get("cluster")
+    pid = job.get("slurm_id")
+    kind = job.get("kind") or "job"
+    prior = set(prior_kinds)
+    cur_state = _state(job.get("state"))
+    if spec is None:
+        spec = spec_of(job)
+    status = _status_json(entry)
+    files = dict(entry or {})
+    heartbeat = _int(files.get("heartbeat"))
+    phase = str((status or {}).get("phase") or "") or None
+
+    def set_state(new: JobState) -> bool:
+        nonlocal cur_state
+        if transition(cur_state, new):
+            cur_state = new
+            out.job["state"] = new.value
+            return True
+        return False
+
+    def finalise(new: JobState, det: Mapping[str, Any]) -> None:
+        was_terminal = cur_state in TERMINAL
+        moved = set_state(new)
+        if not moved and cur_state != new:
+            return
+        for k in ("end_ts", "exit_code", "exit_signal", "reason"):
+            if det.get(k) is not None and (moved or job.get(k) is None):
+                out.job[k] = det[k]
+        if det.get("node") is not None:
+            out.attempt["node"] = det["node"]
+        if det.get("start_ts") is not None and job.get("start_ts") is None:
+            out.job["start_ts"] = det["start_ts"]
+        out.job.setdefault("stale_ticks", 0)
+        out.job["last_seen_ts"] = now
+        out.job["cancel_hard_ts"] = None
+        out.attempt["state"] = AttemptState.DONE.value
+        out.attempt["final_state"] = new.value
+        if det.get("exit_code") is not None:
+            out.attempt["exit_code"] = det["exit_code"]
+        if det.get("end_ts") is not None:
+            out.attempt["end_ts"] = det["end_ts"]
+        if not moved:
+            return
+        if not was_terminal:
+            out.job["terminal_ts"] = now
+        out.terminal = new
+        payload = {
+            "exit_code": det.get("exit_code"), "exit_signal": det.get("exit_signal"),
+            "elapsed_s": det.get("elapsed_s"),
+            "time_limit_s": det.get("time_limit_s") if det.get("time_limit_s") is not None else time_limit_s(spec),
+            "cost_su": None, "stdout_path": job.get("stdout_path"), "last_line": job.get("last_line"),
+            "cause": det.get("cause"), "source": det.get("source"), "restarts": int(job.get("restarts") or 0),
+            "by": det.get("by"), "state": new.value, "pid": _int(pid), "scheduler": "none",
+        }
+        hint = terminal_hint(new, det, spec)
+        if hint:
+            payload["hint"] = hint
+        out.event(new.value.lower(), terminal_summary(handle, cluster, pid, new, det), **payload)
+        out.action("release_devices", handle=handle)
+        if kind == "alloc":
+            out.event("alloc_ended", f"{handle} allocation ended ({new.value})", state=new.value)
+            out.action("abort_cmds", handle=handle)
+
+    if heartbeat is not None and heartbeat != _int(job.get("heartbeat_ts")):
+        out.job["heartbeat_ts"] = heartbeat
+    progress = files.get("progress.json")
+    if isinstance(progress, Mapping) and progress:
+        out.job["progress_json"] = dict(progress)
+
+    # 1. a finished payload: status.json is the machine's sacct
+    if phase == "exited":
+        new, det = classify_helper(status or {}, spec)
+        if kind == "alloc" and new == JobState.FAILED and _int((status or {}).get("rc")) in (0, None):
+            new = JobState.COMPLETED                  # the agent exits 0 on release; that is not a failure
+        det = {**det, "by": "agent" if job.get("cancel_requested_ts") else det.get("by")}
+        finalise(new, det)
+        return out
+
+    # 2. the pid is gone and nothing wrote an exit status. This is checked BEFORE the "still running" phases on
+    # purpose: status.json is whatever the wrapper last managed to write, and a wrapper killed with SIGKILL (or
+    # a machine that rebooted) leaves a file saying "running" for ever. Liveness decides whether a job is alive;
+    # status.json only decides how it ended.
+    if alive is False:
+        stale = int(job.get("stale_ticks") or 0) + 1
+        out.job["stale_ticks"] = stale
+        if stale < HOST_STALE_TICKS_LOST:
+            return out
+        cancelled = job.get("cancel_requested_ts") is not None
+        det = {"exit_code": None, "exit_signal": None, "end_ts": now, "elapsed_s": None,
+               "cause": "cancel" if cancelled else "vanished", "source": "pid",
+               "by": "agent" if cancelled else None,
+               "reason": "process gone, no exit status written"}
+        if cancelled:
+            finalise(JobState.CANCELLED, det)
+        else:
+            finalise(JobState.LOST, det)
+            if "needs_attention:vanished" not in prior:
+                out.event("needs_attention",
+                          f"{handle}: pid {pid} is gone and wrote no exit status",
+                          why="vanished", hint="job_logs(id) for the tail of the output; the machine may have "
+                                               "rebooted or the process was killed with SIGKILL",
+                          state=JobState.LOST.value)
+        return out
+
+    # 3. running: the wrapper or the agent said so this tick
+    if phase in HOST_AGENT_PHASES:
+        out.job["last_seen_ts"] = now
+        out.job["stale_ticks"] = 0
+        if cur_state != JobState.RUNNING and set_state(JobState.RUNNING):
+            started = _int((status or {}).get("start")) or now
+            out.job["start_ts"] = job.get("start_ts") or started
+            out.event("started", f"{handle} running on {(status or {}).get('node') or cluster}",
+                      node=(status or {}).get("node"), wait_s=0, pid=_int(pid), state=JobState.RUNNING.value)
+        if kind == "alloc" and not int(job.get("alloc_ready") or 0):
+            out.job["alloc_ready"] = 1
+            out.event("alloc_ready", f"{handle} ready on {(status or {}).get('node') or cluster}",
+                      node=(status or {}).get("node"), end_ts=job.get("alloc_end_ts"), state=JobState.RUNNING.value)
+        if heartbeat is not None and now - heartbeat > HEARTBEAT_STALE_S \
+                and "needs_attention:heartbeat_stale" not in prior:
+            out.event("needs_attention", f"{handle} heartbeat is {now - heartbeat}s old while RUNNING",
+                      why="heartbeat_stale", hint="job_logs(id) to inspect; the payload may be wedged",
+                      state=JobState.RUNNING.value)
+        _alloc_expiring(out, job, kind, now, prior)
+        return out
+
+    # 4. alive, but no status yet (the wrapper has not written one): only note that we saw it
+    if alive:
+        out.job["last_seen_ts"] = now
+        out.job["stale_ticks"] = 0
+        _alloc_expiring(out, job, kind, now, prior)
+    return out
+
+
+def _alloc_expiring(out: Outcome, job: Mapping[str, Any], kind: str, now: int, prior: set[str]) -> None:
+    """``alloc_expiring`` once, 10 minutes before a machine allocation gives its devices back."""
+    if kind != "alloc" or "alloc_expiring" in prior:
+        return
+    end = _int(job.get("alloc_end_ts"))
+    if end is not None and 0 < end - now <= ALLOC_EXPIRING_S:
+        out.event("alloc_expiring", f"{job.get('handle')} ends in {(end - now) // 60} min",
+                  minutes_left=max(1, (end - now) // 60), state=JobState.RUNNING.value)
+
+
 # --- the orchestrator -----------------------------------------------------------------------------------------
 
 @dataclass
@@ -1018,6 +1195,8 @@ class Monitor:
     async def run_tick(self, cluster: str) -> TickReport:
         """Section 5.2: renew the lease, probe, reconcile inside one fenced write, run side effects, notify."""
         svc = self.service
+        if is_host(svc.profile(cluster)):
+            return await self.run_host_tick(cluster)
         token = await self._renew_lease(cluster)
         st = self.stats.setdefault(cluster, {"ticks": 0, "failed": 0, "events": 0})
         try:
@@ -1108,6 +1287,279 @@ class Monitor:
                                    token=token)
         await self._after_tick(cluster)
         return TickReport(cluster, True, now=now, events=n_events, actions=done_actions)
+
+    # -- the tick for a machine with no scheduler (design section 14.5) ----------------------------------------
+
+    async def run_host_tick(self, cluster: str) -> TickReport:
+        """One tick against a plain machine: one composite exec, the pure step per job, one fenced write.
+
+        Cheaper than a cluster tick (no ``squeue``/``sacct``) and it doubles as the device snapshot, so
+        ``cluster_status`` and the next placement decision read a view that is at most one tick old.
+        """
+        svc = self.service
+        token = await self._renew_lease(cluster)
+        st = self.stats.setdefault(cluster, {"ticks": 0, "failed": 0, "events": 0})
+        try:
+            caps = await svc.caps(cluster)
+        except (SlurmMcpError, CommandTimeout, ConnectionDropped, asyncssh.Error, OSError) as e:
+            return await self._tick_failed(cluster, token, e)
+        profile = svc.profile(cluster)
+        client = svc.client(cluster)
+        clock = svc.clock(cluster)
+        plan = await self.store.read(lambda c: self._host_plan(c, cluster))
+        first = self.first_tick.get(cluster, False)
+        if plan.idle and not first:
+            await self._refresh_snapshot_if_idle(cluster)
+            self.last_tick[cluster] = time.time()
+            self.last_tick_now[cluster] = clock.remote_now()
+            return TickReport(cluster, True, now=clock.remote_now(), skipped=True)
+        try:
+            obs = await client.tick(plan.ids, plan.ctrl_dirs, plan.rc_paths, gpus=True)
+        except (IncompleteProbe, CommandTimeout, ConnectionDropped, SlurmMcpError, asyncssh.Error, OSError) as e:
+            return await self._tick_failed(cluster, token, e)
+        now = int(obs.get("now") or clock.remote_now())
+        self._cache_host_snapshot(cluster, obs, now)
+        outcomes: dict[str, Outcome] = {}
+        specs: dict[str, JobSpec | None] = {}
+        for job in plan.jobs:
+            handle = job["handle"]
+            spec = spec_of(job)
+            specs[handle] = spec
+            pid = _int(job.get("slurm_id"))
+            if pid is None and _state(job.get("state")) in PRE_SLURM:
+                continue        # nothing was launched yet: the Submitter owns this row (and a QUEUED one is
+                                # resumed below), so no file in the ctrl dir can say anything about it
+            outcomes[handle] = observe_host(
+                job, obs["files"].get(job.get("ctrl_dir") or "", {}),
+                obs["pids"].get(pid) if pid is not None else None, now, spec,
+                prior_kinds=plan.prior_kinds.get(handle, set()), observed_late=first)
+        ctx = _TickContext(cluster=cluster, now=now, caps=caps, profile=profile, plan=plan, obs=obs,
+                           outcomes=outcomes, specs=specs, untracked=[], observed_late=first, healthy_s={},
+                           enrich_rows=[])
+        actions, n_events = await self.store.write_fenced(token, lambda c: self._apply_host(c, ctx))
+        st["ticks"] += 1
+        st["events"] += n_events
+        done_actions = await self._run_host_actions(cluster, token, actions)
+        await self._resume_host_queued(cluster, ctx)
+        self.failures[cluster] = 0
+        self.first_tick[cluster] = False
+        self.last_tick[cluster] = time.time()
+        self.last_tick_now[cluster] = now
+        if self.unreachable.get(cluster):
+            self.unreachable[cluster] = False
+            await self.events.emit("cluster_recovered", cluster=cluster, summary=f"{cluster} reachable again",
+                                   ts=now, token=token)
+        await self._after_tick(cluster)
+        return TickReport(cluster, True, now=now, events=n_events, actions=done_actions)
+
+    def _cache_host_snapshot(self, cluster: str, obs: Mapping[str, Any], now: int) -> None:
+        """Publish the tick's device view as the cluster snapshot (no extra SSH for status or placement)."""
+        try:
+            self.service._snapshots[cluster] = {"ts": now, "host": obs.get("host"), "gpus": obs.get("gpus") or [],
+                                                "load": obs.get("load") or {}, "mem": obs.get("mem") or {},
+                                                "partitions": {}, "rc": (obs.get("rc") or {}).get("GPU"),
+                                                "fetched_local": time.time()}
+        except Exception as e:  # pragma: no cover - a cache write must never fail a tick
+            log.debug("%s: snapshot cache update failed: %s", cluster, e)
+
+    def _host_plan(self, conn: Any, cluster: str) -> TickPlan:
+        """The ledger view one host tick starts from: live rows (pid or not), their ctrl dirs and command rcs."""
+        store = self.store
+        plan = TickPlan()
+        live = store.list_jobs(conn, cluster=cluster, states=list(LIVE), order_by="created_local, handle")
+        plan.live_count = len(live)
+        plan.jobs = list(live)
+        for r in live:
+            handle = r["handle"]
+            plan.attempts[handle] = store.current_attempt(conn, handle) or {}
+            pid = _int(r.get("slurm_id"))
+            if pid is not None and pid not in plan.ids:
+                plan.ids.append(pid)
+                plan.tracked_ids.add(pid)
+            if r.get("ctrl_dir") and r["ctrl_dir"] not in plan.ctrl_dirs:
+                plan.ctrl_dirs.append(r["ctrl_dir"])
+            evs = self.events.events_for_sync(conn, handle)
+            plan.prior_kinds[handle] = prior_kind_keys(e.model_dump() for e in evs)
+            if r.get("kind") == "alloc":
+                for cmd in store.alloc_cmds_for(conn, handle, states=[CmdState.queued, CmdState.running]):
+                    plan.cmds.append(cmd)
+                    plan.rc_paths.append(rc_path_for(cmd["out_path"]))
+        for a in store.select(conn, "attempts", {"cluster": cluster}):
+            if a.get("state") != AttemptState.UNCONFIRMED.value:
+                continue
+            job = store.get_job_base(conn, a["handle"])
+            if job and _state(job.get("state")) in LIVE and int(job.get("attempt_no") or 0) == int(a["attempt_no"]):
+                plan.unconfirmed.append(a)
+                if a.get("ctrl_dir") and a["ctrl_dir"] not in plan.ctrl_dirs:
+                    plan.ctrl_dirs.append(a["ctrl_dir"])
+        plan.queued = [r for r in live if _state(r.get("state")) == JobState.QUEUED]
+        return plan
+
+    def _apply_host(self, conn: Any, ctx: "_TickContext") -> tuple[list[dict[str, Any]], int]:
+        """The fenced write of a host tick: outcomes, command results, pid confirmation, device claims."""
+        store = self.store
+        actions: list[dict[str, Any]] = []
+        n_events = 0
+        now = ctx.now
+        cluster = ctx.cluster
+
+        def emit(kind: str, handle: str | None, pid: Any, summary: str, payload: dict[str, Any],
+                 state: Any = None) -> None:
+            nonlocal n_events
+            body = dict(payload)
+            if ctx.observed_late:
+                body["observed_late"] = True
+            self.events.append(conn, kind, handle, cluster, str(pid) if pid is not None else None, summary, body,
+                               ts=now, state=state)
+            n_events += 1
+
+        for handle, o in ctx.outcomes.items():
+            job = next((j for j in ctx.plan.jobs if j["handle"] == handle), None)
+            if job is None:
+                continue
+            attempt = ctx.plan.attempts.get(handle) or {}
+            if o.job:
+                store.update_job(conn, handle, **o.job)
+            if o.attempt and attempt.get("id") is not None:
+                store.update_attempt(conn, int(attempt["id"]), **o.attempt)
+            new_state = o.job.get("state", job.get("state"))
+            for kind, summary, payload in o.events:
+                emit(kind, handle, job.get("slurm_id"), summary, payload, state=payload.get("state", new_state))
+            for act in o.actions:
+                op = act.get("op")
+                if op == "abort_cmds":
+                    for cmd in store.alloc_cmds_for(conn, handle, states=[CmdState.queued, CmdState.running]):
+                        store.update_alloc_cmd(conn, cmd["id"], state=CmdState.aborted, done_ts=now)
+                elif op == "release_devices":
+                    claims = store.kv_get(conn, host_gpus.devices_key(cluster)) or {}
+                    if handle in claims:
+                        store.kv_set(conn, host_gpus.devices_key(cluster),
+                                     host_gpus.without_claim(claims, handle))
+                else:
+                    actions.append({**act, "handle": handle})
+            # The cancel grace of section 14.5: job_control wrote cancel_hard_ts = the moment the TERM stops
+            # being polite. Past it, with the process still there, SIGKILL the group.
+            hard = _int(job.get("cancel_hard_ts"))
+            pid = _int(job.get("slurm_id"))
+            if hard is not None and pid is not None and o.terminal is None and now >= hard \
+                    and ctx.obs["pids"].get(pid):
+                store.update_job(conn, handle, cancel_hard_ts=None)
+                actions.append({"op": "reap", "id": pid, "handle": handle})
+                emit("needs_attention", handle, pid,
+                     f"{handle}: pid {pid} outlived its cancel grace; sending KILL",
+                     {"why": "cancel_grace", "hint": "the payload may leave partial output"},
+                     state=job.get("state"))
+        # command results of an allocation (the agent writes <base>.rc; identical to the cluster path)
+        for cmd in ctx.plan.cmds:
+            rc = ctx.obs["cmds"].get(rc_path_for(cmd["out_path"]))
+            if rc is None:
+                continue
+            state = CmdState.killed if cmd.get("kill_requested_local") else CmdState.done
+            store.update_alloc_cmd(conn, cmd["id"], state=state, rc=_int(rc), done_ts=now)
+            emit("cmd_done", cmd["id"], None, f"{cmd['id']} finished rc={rc}",
+                 {"cmd_id": cmd["id"], "rc": _int(rc), "out_path": cmd["out_path"], "handle": cmd["handle"]},
+                 state=state.value)
+        # an UNCONFIRMED launch is settled by the pid file, never by launching again (design rule 3)
+        for a in ctx.plan.unconfirmed:
+            handle = a["handle"]
+            files = ctx.obs["files"].get(a.get("ctrl_dir") or "") or {}
+            pid = _int(str(files.get("pid") or "").strip() or None)
+            if pid is None:
+                age = time.time() - float(a.get("invoked_local") or time.time())
+                if age > UNCONFIRMED_DEADLINE_S and not _submit_active(self.service.components.get("submitter"), handle):
+                    store.update_attempt(conn, int(a["id"]), state=AttemptState.FAILED, reason="launch_unconfirmed",
+                                         end_ts=now, final_state=JobState.FAILED.value)
+                    base = store.get_job_base(conn, handle) or {}
+                    if transition(base.get("state"), JobState.FAILED):
+                        store.update_job(conn, handle, state=JobState.FAILED, terminal_ts=now, end_ts=now,
+                                         reason="launch_unconfirmed")
+                    emit("needs_attention", handle, None,
+                         f"{handle}: the launch was never confirmed ({int(age)}s, no pid file)",
+                         {"why": "submit_unconfirmed",
+                          "hint": f"nothing is running; inspect {a.get('ctrl_dir')} then submit_job again"},
+                         state=JobState.FAILED.value)
+                    actions.append({"op": "rm_lock", "path": f"{a.get('ctrl_dir')}/.launch.lock", "handle": handle})
+                continue
+            base = store.get_job_base(conn, handle) or {}
+            store.update_attempt(conn, int(a["id"]), slurm_id=str(pid), state=AttemptState.ACTIVE,
+                                 confirmed_local=time.time(), submit_ts=now, reason=None)
+            if transition(base.get("state"), JobState.RUNNING):
+                store.update_job(conn, handle, state=JobState.RUNNING, submit_ts=base.get("submit_ts") or now,
+                                 start_ts=base.get("start_ts") or now, last_seen_ts=now, reason=None)
+            emit("submitted", handle, pid, f"{handle} confirmed running as pid {pid} (launch reply was lost)",
+                 {"target": f"{cluster}:{HOST_PARTITION}", "attempt_no": int(a["attempt_no"]), "pid": pid,
+                  "ctrl_dir": a.get("ctrl_dir"), "workdir": a.get("workdir"), "source": "pid_file",
+                  "scheduler": "none"}, state=JobState.RUNNING.value)
+        # a claim whose handle is no longer live must not keep a device reserved for ever
+        live_handles = [j["handle"] for j in ctx.plan.jobs]
+        claims = store.kv_get(conn, host_gpus.devices_key(cluster)) or {}
+        pruned = host_gpus.live_only(claims, live_handles)
+        if pruned != claims:
+            store.kv_set(conn, host_gpus.devices_key(cluster), pruned)
+        return actions, n_events
+
+    async def _run_host_actions(self, cluster: str, token: int, actions: list[dict[str, Any]]) -> int:
+        """Side effects of a host tick, after the fenced write committed (design section 14.5)."""
+        if not actions:
+            return 0
+        client = self.service.client(cluster)
+        done = 0
+        for a in actions:
+            op = a.get("op")
+            try:
+                if op == "reap":
+                    await client.reap(a["id"])
+                    done += 1
+                elif op == "rm_lock":
+                    await client.run(f"rm -rf {_q(a['path'])}", login_shell=False)
+                    done += 1
+                elif op == "signal":
+                    await client.signal_job(a.get("ctrl_dir") or ".", a["id"], a.get("signal") or "TERM")
+                    done += 1
+            except (SlurmMcpError, CommandTimeout, ConnectionDropped, asyncssh.Error, OSError) as e:
+                log.warning("%s: host side effect %s failed: %s", cluster, op, e)
+        return done
+
+    async def _resume_host_queued(self, cluster: str, ctx: "_TickContext") -> None:
+        """Start QUEUED jobs whose devices have come free (design section 14.7).
+
+        The machine equivalent of section 5.2 step 10b: oldest first, and only as many as there are free
+        devices, so a tick cannot hand the same GPU to two jobs.
+        """
+        if not ctx.plan.queued:
+            return
+        submitter = self.service.components.get("submitter")
+        resume = getattr(submitter, "resume_queued", None)
+        if not callable(resume):
+            return
+        profile = ctx.profile
+        claims = await self.service.device_claims(cluster)
+        held = host_gpus.claims_to_held(claims)
+        excluded = set(getattr(profile, "gpus_exclude", None) or [])
+        free = [int(g["index"]) for g in (ctx.obs.get("gpus") or [])
+                if int(g["index"]) not in held and int(g["index"]) not in excluded
+                and host_gpus.occupancy(g) is None]
+        cap = getattr(profile, "max_gpus", None)
+        if cap is not None:
+            free = free[:max(0, int(cap) - len(held))]
+        for job in sorted(ctx.plan.queued, key=lambda r: (float(r.get("created_local") or 0), r["handle"])):
+            spec = ctx.specs.get(job["handle"]) or spec_of(job)
+            want = int(getattr(getattr(spec, "resources", None), "gpus", 0) or 0)
+            if want > len(free):
+                continue
+            try:
+                # Each resume is awaited to completion before the next one starts. They all pick from the same
+                # device view, so running them concurrently would hand the emptiest device to both: the claim
+                # one job writes when it launches is what steers the next away from it.
+                task = resume(job["handle"])
+                if task is not None:
+                    await _await_maybe(task)
+            except Exception as e:
+                log.warning("%s: resume_queued(%s) failed: %s", cluster, job["handle"], e)
+                continue
+            free = free[want:]
+            if not free and want:
+                break
 
     async def _after_tick(self, cluster: str) -> None:
         notify = self.service.components.get("notify")

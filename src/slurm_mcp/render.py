@@ -595,6 +595,122 @@ def render_alloc_sbatch(spec: JobSpec, handle: str, attempt_no: int, token: str,
     return text
 
 
+def _pid_line(ctrl_dir: str) -> str:
+    """Record our own pid before anything else can fail (design section 14.4).
+
+    ``host-launch.sh`` reads this file to answer, and treats its existence as "the payload was started", so it
+    must be written by the process that actually runs the payload -- ``setsid`` forks when the caller is a
+    process-group leader, which would make the launcher's ``$!`` name the wrong process.
+    """
+    # The format string is single-quoted exactly as in wrap.sh: an unquoted `%s\n` survives one round of shell
+    # unescaping as a literal "n" on some shells, which would write "1234n" and make the pid unreadable.
+    q = _q(ctrl_dir + "/pid")
+    tmp = _q(ctrl_dir + "/pid.tmp")
+    return f"printf '%s\\n' \"$$\" > {tmp}.$$ && mv -f {tmp}.$$ {q}"
+
+
+def _relay_lines() -> list[str]:
+    """Make ``run.sh`` a signal relay to the wrapper it started (design section 14.5).
+
+    ``setsid`` is how a payload gets its own process group, and it is not everywhere (BusyBox images, MSYS). With
+    it, a cancel can signal the whole group; without it, a ``kill`` reaches ``run.sh`` alone -- and a plain
+    ``wait``ing shell dies without passing anything on, leaving the payload orphaned and the job RUNNING for
+    ever. Forwarding explicitly makes the cancel work either way, and the re-wait keeps ``run.sh`` alive until
+    the wrapper has written its exit status, so the pid in the ledger means "this job is still going".
+    """
+    return [
+        'relay() { INTR=1; kill -s "$1" "$W" 2>/dev/null; }',
+        "trap 'relay TERM' TERM",
+        "trap 'relay USR1' USR1",
+        "trap 'relay INT' INT",
+    ]
+
+
+def _wait_lines() -> list[str]:
+    """``wait`` for the wrapper, re-waiting when a trap interrupted it (the wrap.sh re-wait patch, section 7.1)."""
+    return [
+        'wait "$W"; RC=$?',
+        '# a trapped signal makes `wait` return 128+signum before the trap runs; re-wait for the real status',
+        'while [ -n "${INTR:-}" ] && [ "$RC" -gt 128 ]; do INTR=""; PREV=$RC; wait "$W"; RC=$?; '
+        '[ "$RC" -eq 127 ] && RC=$PREV; done',
+        '[ -n "${WD:-}" ] && kill "$WD" 2>/dev/null',
+        'exit "$RC"',
+    ]
+
+
+def _watchdog_lines(target: str, kind: str = "job") -> list[str]:
+    """The wall-clock limit a machine has no scheduler to enforce (design section 14.4).
+
+    SLURM sends ``USR1`` at ``--signal=B:USR1@grace`` and ``TERM`` at the limit; ``wrap.sh`` already reads that
+    pair and classifies the result as ``TIMEOUT`` rather than ``FAILED``. So on a machine ``run.sh`` sends the
+    same two signals at the same two moments, and nothing downstream needs to know the difference. For an
+    allocation the limit writes the ``release`` file instead, so the agent stops its commands and exits cleanly.
+    """
+    if kind == "alloc":
+        return [
+            'if [ "${SLURM_MCP_TIMELIMIT_S:-0}" -gt 0 ]; then',
+            f'  ( sleep "$SLURM_MCP_TIMELIMIT_S"; : > {_q(target)} 2>/dev/null; sleep 60; '
+            '    kill -s TERM "$W" 2>/dev/null ) & WD=$!',
+            "fi",
+        ]
+    return [
+        'if [ "${SLURM_MCP_TIMELIMIT_S:-0}" -gt 0 ]; then',
+        '  WARN=$(( SLURM_MCP_TIMELIMIT_S - ${SLURM_MCP_GRACE:-120} ))',
+        '  [ "$WARN" -lt 1 ] && WARN=1',
+        '  ( sleep "$WARN"; kill -s USR1 "$W" 2>/dev/null; sleep "${SLURM_MCP_GRACE:-120}"; '
+        'kill -s TERM "$W" 2>/dev/null ) & WD=$!',
+        "fi",
+    ]
+
+
+def render_host_run(spec: JobSpec, handle: str, attempt_no: int, token: str, ctrl_dir: str, workdir: str,
+                    control_root: str, sha8: str, *, rendered_at: datetime | str | None = None) -> str:
+    """``run.sh``: what a plain machine runs instead of ``job.sbatch`` (design section 14.4).
+
+    Same three files as a cluster job (``env.sh``, ``user_body.sh``, and ``wrap.sh`` around the payload), so
+    status, exit classification, heartbeats and progress work identically. What the scheduler would have done
+    -- record an id, enforce the wall limit -- is done here by the pid line and the watchdog.
+    """
+    wrap = _q(f"{control_root.rstrip('/')}/bin/{sha8}/wrap.sh")
+    body = f"bash {_q(ctrl_dir + '/user_body.sh')}"
+    lines = ["#!/bin/bash",
+             _tracking_line(handle, attempt_no, token, rendered_at),
+             "# started by host-launch.sh on a machine with no scheduler (design section 14.4)",
+             _pid_line(ctrl_dir),
+             f"source {_q(ctrl_dir + '/env.sh')}",
+             f"cd {_q(workdir)} || exit 97"]
+    if spec.wrap:
+        lines.append(f"{wrap} {_q(ctrl_dir)} -- {body} &")
+    else:
+        lines.append(f"{body} &")
+    lines.append("W=$!")
+    lines += _relay_lines()
+    lines += _watchdog_lines(ctrl_dir + "/release", "job")
+    lines += _wait_lines()
+    text, _ = normalize_text("\n".join(lines) + "\n")
+    return text
+
+
+def render_host_alloc_run(spec: JobSpec, handle: str, attempt_no: int, token: str, ctrl_dir: str, workdir: str,
+                          control_root: str, sha8: str, *, idle_release_s: int = 0,
+                          rendered_at: datetime | str | None = None) -> str:
+    """``run.sh`` for an allocation on a plain machine: the same agent a cluster runs inside a sleeper job."""
+    agent = _q(f"{control_root.rstrip('/')}/bin/{sha8}/alloc-agent.sh")
+    lines = ["#!/bin/bash",
+             _tracking_line(handle, attempt_no, token, rendered_at),
+             "# an allocation on a machine with no scheduler: the agent of section 7.3, started over SSH",
+             _pid_line(ctrl_dir),
+             f"source {_q(ctrl_dir + '/env.sh')}",
+             f"cd {_q(workdir)} || exit 97",
+             f"{agent} {_q(ctrl_dir)} {int(idle_release_s)} &",
+             "W=$!"]
+    lines += _relay_lines()
+    lines += _watchdog_lines(ctrl_dir + "/release", "alloc")
+    lines += _wait_lines()
+    text, _ = normalize_text("\n".join(lines) + "\n")
+    return text
+
+
 def render_env_sh(spec: JobSpec, *, grace_s: int | None = None, on_timeout: str | None = None,
                   max_restarts: int | None = None, child_signal: str | None = None, timelimit_s: int | None = None,
                   modules: Sequence[str] | None = None, setup: str | None = None,
@@ -972,6 +1088,7 @@ __all__ = [
     "DEFAULT_STDOUT_PATTERN", "DEFAULT_ARRAY_STDOUT_PATTERN", "MAIL_TYPES", "COMMENT_PREFIX", "ALLOC_CLI_ARGS",
     "LATE_PATTERN_LETTERS", "NO_VAL_ARRAY_INDEX", "DEPENDENCY_TYPES", "MANAGED_WITH_ARG", "MANAGED_FLAGS",
     "MANAGED_DIRECTIVES", "ParsedScript", "parse_sbatch", "merge_spec", "render_job_sbatch", "render_alloc_sbatch",
+    "render_host_run", "render_host_alloc_run",
     "render_env_sh", "render_user_body", "requeue_flag", "requeueable", "cluster_charges", "partition_family",
     "choose_qos", "resolve_output_patterns", "pattern_needs_controller", "expand_pattern", "RenderedArgs",
     "format_submit_line", "strip_for_test_only", "build_target_args", "target_args",

@@ -87,7 +87,7 @@ def main() -> None:
     by = top + band_h + 30
     claims = [
         ("Nothing to install on the cluster", GREEN,
-         "The three helper scripts are uploaded per job, keyed by content hash, into your own home."),
+         "The four helper scripts are uploaded per job, keyed by content hash, into your own home."),
         ("The password never leaves the keyring", GREEN,
          "Not in a config file, not in a log, not on a command line. auth set refuses a piped stdin."),
         ("Kill the server mid-job and nothing is lost", GREEN,

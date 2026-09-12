@@ -1,7 +1,8 @@
 # Bash tests for the remote helpers (design section 7)
 
-`test_helpers.sh` exercises `wrap.sh`, `submit.sh` and `alloc-agent.sh` from `src/slurm_mcp/helpers/`
-with real bash, a fake `sbatch`/`scontrol` on `PATH` and short-lived payload scripts. It prints TAP-like
+`test_helpers.sh` exercises `wrap.sh`, `submit.sh`, `alloc-agent.sh` and `host-launch.sh` (design section
+14.4) from `src/slurm_mcp/helpers/` with real bash, a fake `sbatch`/`scontrol` on `PATH` and short-lived
+payload scripts. It prints TAP-like
 lines (`ok - NAME`, `not ok - NAME: reason`, `skip - NAME: reason`) and exits non-zero when anything failed.
 
 ```
@@ -20,14 +21,15 @@ Real Linux bash 4+ with GNU coreutils and `setsid` is the reference environment 
 "real Linux bash is mandatory"). Run it:
 
 - locally under WSL: `wsl bash tests/bash/test_helpers.sh` (the repo is visible under `/mnt/c/...`);
-- on a cluster login node: copy `tests/bash/test_helpers.sh` and the three helpers, then
+- on a cluster login node or a plain machine: copy `tests/bash/test_helpers.sh` and the helpers, then
   `TMPDIR=$HOME/tmp bash test_helpers.sh --helpers ./helpers` (the fake `sbatch`/`scontrol` shims are put
   first on `PATH`, so the real SLURM binaries are never called; nothing is submitted). Use `--helpers
   <control_root>/bin/<sha8>` to test exactly what the server deployed.
 - on CI: a Linux job running `bash tests/bash/test_helpers.sh` plus `pytest tests/unit/test_helpers_bash.py`.
 
-The full suite takes about 90 s: `submit_err3_lock_held` waits the scripted 30 s lock timeout and
-`submit_retry_busy` the 10 s controller-busy retry.
+The full suite takes about 100 s: `submit_err3_lock_held` waits the scripted 30 s lock timeout,
+`submit_retry_busy` the 10 s controller-busy retry and `launch_no_pidfile` the 10 s the launcher allows a
+run script to record its pid.
 
 ## Smoke subset (Git Bash on Windows)
 

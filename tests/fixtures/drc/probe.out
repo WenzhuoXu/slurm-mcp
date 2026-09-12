@@ -1,0 +1,70 @@
+::ENV
+/home/wxu|wxu|drc-Precision-7960-Tower||||1789244305|-0400|wxu|wxu users
+::OS
+Linux|6.8.0-138-generic|x86_64|Ubuntu 22.04.5 LTS
+::CPU
+24|Intel(R) Xeon(R) w5-3423
+::MEM
+MemTotal:=97958332
+MemAvailable:=91444032
+SwapTotal:=2097148
+SwapFree:=1722620
+::LOAD
+10.80 7.97 7.48 5/798 3344747
+168687.12 3427684.14
+::GPU
+0, GPU-47f27d3a-583d-c299-694f-a4dc7e0deb44, 20475, 15, 0, 41, 11.87, Default, Enabled, 615.71.09, NVIDIA RTX 4000 Ada Generation
+1, GPU-31ce3f8c-2e92-7112-99e7-d402f657994a, 20475, 15, 0, 37, 10.73, Default, Enabled, 615.71.09, NVIDIA RTX 4000 Ada Generation
+2, GPU-ae177316-cf84-ff22-1377-0d93882b1829, 20475, 15, 0, 37, 11.25, Default, Enabled, 615.71.09, NVIDIA RTX 4000 Ada Generation
+3, GPU-c9ab4bd0-0cb2-9b98-28f7-fddda051d1ad, 20475, 280, 0, 34, 14.15, Default, Enabled, 615.71.09, NVIDIA RTX 4000 Ada Generation
+::RC 0
+::GPUPROC
+::PS
+      1 root        168558 /sbin/init splash
+   2428 root        168533 /usr/bin/<a service with a token in its argv, removed>
+   3104 root        168520 /usr/bin/nvidia-persistenced --user nvidia-persistenced
+   4791 wxu         168376 /usr/bin/gnome-keyring-daemon --start --foreground --components=secrets
+ 318244 chaneuis      8123 python train.py --config configs/ddpm.yaml --batch-size 64
+3306150 wxu             12 ps -eo pid=,user=,etimes=,args=
+::CUDA
+nvcc|
+home|
+toolkit|/usr/local/cuda
+toolkit|/usr/local/cuda-12
+toolkit|/usr/local/cuda-12.8
+toolkit|/usr/local/cuda-13
+toolkit|/usr/local/cuda-13.2
+::TOOLS
+nvidia-smi=1
+nvcc=0
+bash=1
+nohup=1
+setsid=1
+timeout=1
+tar=1
+stat=1
+ps=1
+pkill=1
+flock=1
+rsync=1
+jq=0
+sha256sum=1
+python3=1
+conda=0
+uv=0
+module=0
+docker=0
+apptainer=0
+singularity=0
+tmux=0
+git=1
+free=1
+uptime=1
+who=1
+::DF
+/dev/nvme0n1p3   970085740 834353044  86381376      91% / /home/wxu
+/dev/nvme0n1p3   970085740 834353052  86381368      91% / /home/wxu/.slurm-mcp
+::WHO
+chaneuis pts/0        Sep 12 13:17
+::HELPER
+::END

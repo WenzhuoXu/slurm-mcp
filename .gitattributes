@@ -7,6 +7,7 @@
 *.sh text eol=lf
 src/slurm_mcp/helpers/* text eol=lf
 tests/fakeslurm/bin/* text eol=lf
+tests/fakehost/bin/* text eol=lf
 
 # Recorded cluster output: byte-for-byte fixtures, never touched.
 tests/fixtures/** -text

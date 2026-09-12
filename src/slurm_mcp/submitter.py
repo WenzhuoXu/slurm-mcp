@@ -31,7 +31,7 @@ from typing import Any
 from . import placer
 from . import render
 from .clock import format_duration
-from .config import ClusterProfile, control_root as profile_control_root
+from .config import ClusterProfile, control_root as profile_control_root, is_host
 from .errors import SlurmMcpError, err
 from .helpers import bundle_sha8
 from .models import JobSpec, PlacementPolicy, PlanOption, SubmitResult, Target, Uploads, parse_input
@@ -509,7 +509,10 @@ class Submitter:
         elif js.cluster:
             cluster = js.cluster
         elif names:
-            cluster = names[0]
+            # Only a provisional home for the paths; auto placement may move it (step 5). It must not be a
+            # machine with no scheduler unless that is all there is: a machine is never an automatic choice
+            # (design section 14.8), and picking one here would run the job there without ranking anything.
+            cluster = next((n for n in names if not is_host(self.service.profile(n))), names[0])
         else:
             raise err("E_NO_TARGET", "no cluster configured", fix="run 'slurm-mcp cluster add' first")
         self.service.profile(cluster)
@@ -764,6 +767,10 @@ class Submitter:
                                                  "plan": None, "hold": False, "deps": None, "kind": row.get("kind") or "job",
                                                  "fallen_back": False})
         cluster = row["cluster"]
+        if is_host(self.service.profile(cluster)):
+            # A machine has no queue to place into and no sbatch to call: section 14.4 takes over from step 5.
+            await self._host_pipeline(handle, row, spec, prepared, pl, start_step)
+            return
         policy = await self.service.placement_policy()
         target: Target | None = pl.get("explicit") or target_from_json(row.get("target_json"))
         if start_step <= 5:
@@ -820,6 +827,35 @@ class Submitter:
             if outcome is None:
                 return
             target, row = outcome
+
+    async def _host_pipeline(self, handle: str, row: dict[str, Any], spec: JobSpec, prepared: _Prepared,
+                             pl: dict[str, Any], start_step: int) -> None:
+        """Steps 4-7 on a machine with no scheduler (design section 14.4), via ``host.runner.HostRunner``.
+
+        The helper bundle is always deployed here, not only for wrapped jobs: ``host-launch.sh`` is how anything
+        starts on a machine, so an unwrapped job needs it too.
+        """
+        cluster = row["cluster"]
+        runner = self.service.components.get("host")
+        if runner is None:
+            from .host.runner import HostRunner
+            runner = self.service.attach("host", HostRunner(self.service))
+        self.phase[handle] = "discovering"
+        await self.service.caps(cluster)
+        # Step 5 of section 5.1, and not optional here: paths derived before discovery still read "$HOME", which
+        # SFTP cannot expand and `source '$HOME/...'` (single-quoted by the renderer) would not either -- the
+        # run script would die before writing a status, and every output glob would match nothing. Now that caps
+        # are loaded, re-derive them against the machine's real home.
+        if "$HOME" in json.dumps([row["ctrl_root"], row["workdir"], row.get("stdout_pattern") or "",
+                                  row.get("stderr_pattern") or ""]):
+            row = await self._rederive(handle, cluster, spec, prepared, attempt_no=int(row["attempt_no"]))
+        self.phase[handle] = "deploying helpers"
+        await self.service.helpers_ready(cluster)
+        if start_step <= 5 and spec.inputs:
+            await self._stage_inputs(handle, spec, cluster, row["workdir"])
+            row = await self.store.read(lambda c: self.store.get_job(c, handle))
+        self.phase[handle] = "placing"
+        await runner.run_pipeline(handle, row, spec, prepared, pl)
 
     async def _stage_inputs(self, handle: str, spec: JobSpec, cluster: str, workdir: str) -> None:
         """Section 5.1 step 4 inputs: delegated to the ``transfer`` component (phase 3); ``E_UPLOAD`` without it."""

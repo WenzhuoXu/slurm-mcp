@@ -1,0 +1,123 @@
+{
+  "gpu": {
+    "cmd": "nvidia-smi --query-gpu=index,uuid,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,compute_mode,persistence_mode,driver_version,name --format=csv,noheader,nounits",
+    "rc": 0,
+    "stdout_bytes": 521,
+    "stderr_bytes": 0
+  },
+  "gpu_apps": {
+    "cmd": "nvidia-smi --query-compute-apps=pid,used_memory,gpu_uuid,process_name --format=csv,noheader,nounits",
+    "rc": 0,
+    "stdout_bytes": 0,
+    "stderr_bytes": 0
+  },
+  "nvidia_smi_l": {
+    "cmd": "nvidia-smi -L",
+    "rc": 0,
+    "stdout_bytes": 348,
+    "stderr_bytes": 0
+  },
+  "ps": {
+    "cmd": "ps -eo pid=,user=,etimes=,args= | head -400",
+    "rc": 0,
+    "stdout_bytes": 20195,
+    "stderr_bytes": 0
+  },
+  "os": {
+    "cmd": "printf '%s|%s|%s|' \"$(uname -s)\" \"$(uname -r)\" \"$(uname -m)\"; ( . /etc/os-release 2>/dev/null; printf '%s\n' \"${PRETTY_NAME:-}\" )",
+    "rc": 0,
+    "stdout_bytes": 50,
+    "stderr_bytes": 0
+  },
+  "cpu": {
+    "cmd": "printf '%s|' \"$(nproc)\"; sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1",
+    "rc": 0,
+    "stdout_bytes": 28,
+    "stderr_bytes": 0
+  },
+  "meminfo": {
+    "cmd": "head -8 /proc/meminfo",
+    "rc": 0,
+    "stdout_bytes": 224,
+    "stderr_bytes": 0
+  },
+  "loadavg": {
+    "cmd": "cat /proc/loadavg; cat /proc/uptime",
+    "rc": 0,
+    "stdout_bytes": 51,
+    "stderr_bytes": 0
+  },
+  "cuda": {
+    "cmd": "nvcc --version; echo \"CUDA_HOME=${CUDA_HOME:-}\"; ls -d /usr/local/cuda* 2>/dev/null",
+    "rc": 0,
+    "stdout_bytes": 107,
+    "stderr_bytes": 38
+  },
+  "who": {
+    "cmd": "who",
+    "rc": 0,
+    "stdout_bytes": 55,
+    "stderr_bytes": 0
+  },
+  "df_home": {
+    "cmd": "df -Pk \"$HOME\"",
+    "rc": 0,
+    "stdout_bytes": 125,
+    "stderr_bytes": 0
+  },
+  "env": {
+    "cmd": "echo \"$HOME|$USER|$(hostname -f 2>/dev/null || hostname)|${PROJECT:-}|${SCRATCH:-}|${LOCAL:-}|$(date +%s)|$(date +%z)|$(id -gn)|$(id -Gn)\"",
+    "rc": 0,
+    "stdout_bytes": 73,
+    "stderr_bytes": 0
+  },
+  "tools": {
+    "cmd": "for t in nvidia-smi nvcc bash nohup setsid timeout tar stat ps pkill flock rsync jq sha256sum python3 conda uv module docker apptainer singularity tmux git free uptime who; do printf '%s=' \"$t\"; command -v \"$t\" >/dev/null 2>&1 && echo 1 || echo 0; done",
+    "rc": 0,
+    "stdout_bytes": 215,
+    "stderr_bytes": 0
+  },
+  "host": "drc.lan.local.cmu.edu (Dell Precision 7960 Tower, Ubuntu 22.04.5, 4x RTX 4000 Ada)",
+  "scheduler": "none",
+  "captured": "2026-09-12 via scripts/collect_fixtures.py drc --host, over the slurm-mcp transport",
+  "provenance": [
+    "REAL output from drc unless a file says otherwise below.",
+    "probe.out / snapshot.out are the section-14.2 and 14.3 probes verbatim, with two sections replaced:",
+    "  ::PS   - the real process list carried a live cloudflared --token in its argv, so it is reduced to the",
+    "           reviewed rows in ps.out (real columns and spacing, nothing private).",
+    "  ::WHO  - the login source address is removed.",
+    "gpu_busy.out / gpu_apps_busy.out are constructed from the real gpu.out (same devices, same UUIDs) with two",
+    "  devices made to look like another user is training on them: the machine was idle at capture time, and the",
+    "  busy case is what the GPU arbitration of section 14.7 has to get right.",
+    "gpu_none.out is empty on purpose: a machine with no NVIDIA driver is a CPU host, not a failure.",
+    "Re-capture with: python scripts/collect_fixtures.py drc --host   (then re-run the ::PS/::WHO sanitising)"
+  ],
+  "notes": [
+    "nvcc is NOT on PATH here although /usr/local/cuda{,-12,-12.8,-13,-13.2} exist - the case that exposed a",
+    "  parsing bug (the empty nvcc line ran into the next field, making the version read 'home|').",
+    "`hostname -f` answers with the short name 'drc-Precision-7960-Tower', not an FQDN.",
+    "/proc/meminfo keys arrive with their colon ('MemTotal:=97958332'); the parser strips it.",
+    "$HOME and the control root are one filesystem, 91% full at capture (86 GB free of 970 GB).",
+    "setsid, flock, rsync, python3, git, free, uptime present; jq, conda, uv, module, docker, tmux absent."
+  ],
+  "commands": {
+    "probe.out": "the section-14.2 discovery probe (slurm_mcp.host.commands.discovery)",
+    "snapshot.out": "the section-14.3 load snapshot (slurm_mcp.host.commands.snapshot)",
+    "gpu.out": "nvidia-smi --query-gpu=index,uuid,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,compute_mode,persistence_mode,driver_version,name --format=csv,noheader,nounits",
+    "gpu_busy.out": "nvidia-smi --query-gpu=index,uuid,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,compute_mode,persistence_mode,driver_version,name --format=csv,noheader,nounits   [constructed: two devices busy]",
+    "gpu_apps.out": "nvidia-smi --query-compute-apps=pid,used_memory,gpu_uuid,process_name --format=csv,noheader,nounits   [no rows: nothing was using a GPU]",
+    "gpu_apps_busy.out": "nvidia-smi --query-compute-apps=pid,used_memory,gpu_uuid,process_name --format=csv,noheader,nounits   [constructed to match gpu_busy.out]",
+    "gpu_none.out": "nvidia-smi --query-gpu=index,uuid,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,compute_mode,persistence_mode,driver_version,name --format=csv,noheader,nounits   [constructed: no NVIDIA driver at all]",
+    "nvidia_smi_l.out": "nvidia-smi -L",
+    "ps.out": "ps -eo pid=,user=,etimes=,args=   [reduced to reviewed rows, see provenance]",
+    "who.out": "who   [source address removed]",
+    "env.out": "the ::ENV line of the probe",
+    "os.out": "uname -s/-r/-m + /etc/os-release PRETTY_NAME",
+    "cpu.out": "nproc + /proc/cpuinfo model name",
+    "meminfo.out": "head -8 /proc/meminfo",
+    "loadavg.out": "cat /proc/loadavg; cat /proc/uptime",
+    "cuda.out": "nvcc --version; echo CUDA_HOME; ls -d /usr/local/cuda*   (cuda.err: nvcc not found)",
+    "df_home.out": "df -Pk \"$HOME\"",
+    "tools.out": "command -v over slurm_mcp.host.commands.TOOLS"
+  }
+}

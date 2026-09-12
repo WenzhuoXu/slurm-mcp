@@ -10,8 +10,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -20,6 +22,13 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 KNOWN_HOSTS_PATH = CONFIG_DIR / "known_hosts"
 
 AUTH_METHODS = ("password", "key", "agent")
+# A profile is either a SLURM cluster or a plain SSH machine with no scheduler (design section 14): the
+# transport, ledger, events and file tools are the same; only the scheduler layer differs.
+SCHEDULERS = ("slurm", "none")
+# Keys that only mean something on a SLURM cluster; setting them on a scheduler="none" profile is a mistake
+# worth naming rather than silently ignoring.
+SLURM_ONLY_KEYS = ("default_partition", "default_account", "partition_groups", "qos_map", "no_mem_flag",
+                   "su_rates", "balance_command", "balance_regex")
 DEFAULT_POLL: dict[str, int] = {"base_s": 60, "min_s": 30, "max_s": 120}
 DEFAULT_SSH_MAX_EXEC = 6
 # Keys accepted inside profile.target_overrides[<glob>] (design section 2.1).
@@ -63,6 +72,10 @@ class ClusterProfile:
     target_overrides: dict[str, dict] = field(default_factory=dict)
     ssh_max_exec: int = DEFAULT_SSH_MAX_EXEC
     cmd_timeout_s: int | None = None
+    # --- section 14 additions (plain SSH machines) ---
+    scheduler: str = "slurm"          # slurm | none ("none" = a plain machine: no queue, GPUs held by etiquette)
+    gpus_exclude: list[int] = field(default_factory=list)   # device indices slurm-mcp never picks (e.g. a display GPU)
+    max_gpus: int | None = None       # etiquette cap: never hold more than this many of the machine's GPUs at once
 
     def __post_init__(self) -> None:
         # Fill missing poll keys so callers can index without checks.
@@ -71,8 +84,21 @@ class ClusterProfile:
         self.poll = merged
         self.partition_groups = [list(g) for g in (self.partition_groups or [])]
         self.su_rates = {str(k): float(v) for k, v in (self.su_rates or {}).items()}
+        self.gpus_exclude = sorted({int(i) for i in (self.gpus_exclude or [])})
 
     def validate(self) -> None:
+        if self.scheduler not in SCHEDULERS:
+            raise ValueError(f"scheduler must be one of {SCHEDULERS}, got {self.scheduler!r}")
+        if self.scheduler == "none":
+            set_keys = [k for k in SLURM_ONLY_KEYS if getattr(self, k, None)]
+            if set_keys:
+                raise ValueError(f"scheduler=none has no queue, so {', '.join(set_keys)} would be ignored; "
+                                 f"remove them from the profile")
+            if self.max_gpus is not None and self.max_gpus < 1:
+                raise ValueError("max_gpus must be >= 1")
+        elif self.gpus_exclude or self.max_gpus is not None:
+            raise ValueError("gpus_exclude/max_gpus apply to scheduler=none machines; on a SLURM cluster use "
+                             "target_overrides or configure(placement=...) instead")
         if self.auth not in AUTH_METHODS:
             raise ValueError(f"auth must be one of {AUTH_METHODS}, got {self.auth!r}")
         if self.auth == "key" and not self.key_path:
@@ -107,6 +133,26 @@ class ClusterProfile:
 
 
 # --- resolution helpers (section 2.1 defaults) -----------------------------------------------------
+
+def is_host(profile: ClusterProfile | Any) -> bool:
+    """True for a plain SSH machine (``scheduler="none"``): no queue, no partitions, no SUs."""
+    return str(getattr(profile, "scheduler", "slurm") or "slurm") == "none"
+
+
+def is_slurm(profile: ClusterProfile | Any) -> bool:
+    """True for a SLURM cluster (the default)."""
+    return not is_host(profile)
+
+
+def host_names(profiles: Mapping[str, ClusterProfile]) -> list[str]:
+    """The plain-machine profile names, in configuration order."""
+    return [n for n, p in profiles.items() if is_host(p)]
+
+
+def slurm_names(profiles: Mapping[str, ClusterProfile]) -> list[str]:
+    """The SLURM-cluster profile names, in configuration order."""
+    return [n for n, p in profiles.items() if is_slurm(p)]
+
 
 def control_root(profile: ClusterProfile) -> str:
     """``profile.control_root`` or ``<remote_root>/.slurm-mcp`` or ``$HOME/.slurm-mcp``."""
@@ -215,6 +261,7 @@ def get_profile(name: str) -> ClusterProfile:
 
 
 __all__ = ["CONFIG_DIR", "CONFIG_PATH", "KNOWN_HOSTS_PATH", "AUTH_METHODS", "DEFAULT_POLL",
-           "DEFAULT_SSH_MAX_EXEC", "TARGET_OVERRIDE_KEYS", "ClusterProfile", "control_root", "transfer_host",
+           "DEFAULT_SSH_MAX_EXEC", "TARGET_OVERRIDE_KEYS", "SCHEDULERS", "SLURM_ONLY_KEYS", "ClusterProfile",
+           "is_host", "is_slurm", "host_names", "slurm_names", "control_root", "transfer_host",
            "has_transfer_host", "transfer_endpoint", "poll_settings", "target_override", "profile_from_dict",
            "load_profiles", "save_profiles", "get_profile"]

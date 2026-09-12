@@ -7,7 +7,7 @@ import pytest
 
 from unit.fake_transport import FakeSFTP, FakeTransport, framed_discovery, ok, profile_for
 from slurm_mcp.clock import ClusterClock
-from slurm_mcp.helpers import bundle_sha8
+from slurm_mcp.helpers import BUNDLE_FILES, bundle_sha8
 from slurm_mcp.slurm import discovery as D
 from slurm_mcp.slurm.client import SlurmClient, parse_discovery
 from slurm_mcp.slurm.parse import parse_sections
@@ -119,16 +119,20 @@ async def test_ensure_helpers_deploys_only_when_version_differs(store):
     sha = bundle_sha8()
     sftp = FakeSFTP()
     c, t, holder = _client("trace", [("cat '/trace/group/biosimmlab/wxu2/.slurm-mcp/bin/VERSION'", ok(""))], sftp=sftp)
+    # one atomic rename per helper of the bundle, plus one for bin/VERSION
+    per_deploy = len(BUNDLE_FILES) + 1
     caps = {"helper_sha8": None}
     assert await D.ensure_helpers(c, c.profile, caps, store) == sha
-    assert caps["helper_sha8"] == sha and len(sftp.renames) == 4
+    assert caps["helper_sha8"] == sha and len(sftp.renames) == per_deploy
     assert store.read_sync(lambda conn: store.kv_get(conn, D.caps_key("trace")))["helper_sha8"] == sha
-    assert await D.ensure_helpers(c, c.profile, caps) == sha and len(sftp.renames) == 4
+    assert await D.ensure_helpers(c, c.profile, caps) == sha and len(sftp.renames) == per_deploy
     caps2 = {"helper_sha8": "stale000"}
     c2, t2, _ = _client("trace", [("bin/VERSION", ok(sha + "\n"))], sftp=sftp)
-    assert await D.ensure_helpers(c2, c2.profile, caps2) == sha and len(sftp.renames) == 4 and caps2["helper_sha8"] == sha
+    assert await D.ensure_helpers(c2, c2.profile, caps2) == sha and len(sftp.renames) == per_deploy \
+        and caps2["helper_sha8"] == sha
     c3, t3, _ = _client("trace", [("bin/VERSION", ok("old00000\n"))], sftp=sftp)
-    assert await D.ensure_helpers(c3, c3.profile, {"helper_sha8": None}) == sha and len(sftp.renames) == 8
+    assert await D.ensure_helpers(c3, c3.profile, {"helper_sha8": None}) == sha \
+        and len(sftp.renames) == 2 * per_deploy
 
 
 @pytest.mark.asyncio

@@ -1,9 +1,11 @@
 #!/bin/bash
-# Bash tests for the remote helpers of design section 7 (wrap.sh, submit.sh, alloc-agent.sh).
+# Bash tests for the remote helpers of design sections 7 and 14.4 (wrap.sh, submit.sh, alloc-agent.sh,
+# host-launch.sh). submit.sh and host-launch.sh both key their "already started" record on the attempt
+# token, so *_reused_dir covers a control directory a previous attempt left behind.
 #
 # Usage: test_helpers.sh [--list] [--helpers DIR] [--smoke] [NAME...]
 #   --list       print the test names, one per line, and exit
-#   --helpers    directory holding wrap.sh/submit.sh/alloc-agent.sh (default: ../../src/slurm_mcp/helpers)
+#   --helpers    directory holding the helper scripts (default: ../../src/slurm_mcp/helpers)
 #   --smoke      force the smoke subset (skip tests that need setsid / process groups)
 #   NAME...      run only these tests (default: all)
 # Output: TAP-like lines "ok - NAME", "not ok - NAME: reason", "skip - NAME: reason"; exit 1 if anything failed.
@@ -28,9 +30,12 @@ TESTS=(
   wrap_rc0 wrap_rc3 wrap_array_task wrap_usr1_not_forwarded wrap_usr1_forwarded wrap_term_cancel
   wrap_term_timeout_near_limit wrap_term_preempt wrap_max_restarts wrap_requeue_on_timeout
   wrap_requeue_requested_rc0 wrap_no_requeue_when_fail wrap_term_kills_group
-  submit_ok submit_idempotent submit_err1 submit_retry_busy submit_err3_lock_held submit_err2_no_ctrl
+  submit_ok submit_idempotent submit_reused_dir submit_err1 submit_retry_busy submit_err3_lock_held
+  submit_err2_no_ctrl
   alloc_fg alloc_bg_concurrent alloc_kill_bg_while_fg alloc_heartbeat_during_fg alloc_release alloc_idle_release
   alloc_restart_skips_started
+  launch_ok launch_idempotent launch_reused_dir launch_stdout_stderr launch_err2_no_ctrl launch_err4_no_run
+  launch_no_pidfile
 )
 if [ "$LIST" = 1 ]; then printf '%s\n' "${TESTS[@]}"; exit 0; fi
 
@@ -307,6 +312,28 @@ t_submit_idempotent() {
   expect_eq first "$(printf '%s\n' "$out" | head -n 1)" "JOBID 12345"
   expect_eq ncalls "$(wc -l < "$FAKE_DIR/sbatch.calls" | tr -d ' ')" 1   # sbatch not invoked again
 }
+t_submit_reused_dir() {
+  # A ctrl dir is named after the handle, and handles restart at j1 when state.db is lost, so a later attempt can
+  # land in a directory a previous one filled. Returning the id found there made the server adopt a long-finished
+  # job as this attempt (the same shape that reported a host job COMPLETED without running it, section 14.4).
+  local ctrl; ctrl=$(new_ctrl submit_reuse); echo ok > "$FAKE_DIR/mode"; rm -f "$FAKE_DIR/sbatch.calls"
+  printf '%s\n' 99999 > "$ctrl/jobid"                                   # the previous attempt id
+  printf '%s\n' t-previous > "$ctrl/token"
+  printf '{"v":2,"phase":"exited","rc":0}\n' > "$ctrl/status.json"       # and its exit status
+  : > "$ctrl/cancel.requested"
+  local out; out=$(bash "$HELPERS/submit.sh" "$ctrl" t-mine -- "$ctrl/job.sbatch")
+  expect_eq first "$(printf '%s\n' "$out" | head -n 1)" "JOBID 12345"   # a real submit, not the old id
+  expect_eq jobid "$(cat "$ctrl/jobid")" 12345
+  expect_eq token "$(cat "$ctrl/token")" t-mine
+  expect_nofile "$ctrl/status.json"                                     # stale files are cleared, not inherited
+  expect_nofile "$ctrl/cancel.requested"
+  expect_eq ncalls "$(wc -l < "$FAKE_DIR/sbatch.calls" | tr -d ' ')" 1
+  expect_nofile "$ctrl/.submit.lock"
+  # and the same attempt calling again is still idempotent
+  out=$(bash "$HELPERS/submit.sh" "$ctrl" t-mine -- "$ctrl/job.sbatch")
+  expect_eq repeat "$(printf '%s\n' "$out" | head -n 1)" "JOBID 12345"
+  expect_eq ncalls_again "$(wc -l < "$FAKE_DIR/sbatch.calls" | tr -d ' ')" 1
+}
 t_submit_err1() {
   local ctrl; ctrl=$(new_ctrl submit_err1); echo fail > "$FAKE_DIR/mode"
   local out; out=$(bash "$HELPERS/submit.sh" "$ctrl" t-abc -- "$ctrl/job.sbatch")
@@ -436,6 +463,102 @@ t_alloc_restart_skips_started() {  # a restarted agent never re-runs a command t
   expect_nofile "$ctrl/cmds/001.out"
   expect_grep "$ctrl/cmds/002.out" second
   stop_agent "$APID"
+}
+
+# --- host-launch.sh (design section 14.4) ------------------------------------------------------------
+# A run script that records its own pid (as render.render_host_run does), appends one line per start to
+# `runs`, and then waits so the launcher has something alive to report.
+make_run() {  # ctrl [sleep_s]
+  local ctrl="$1" secs="${2:-30}"
+  cat > "$ctrl/run.sh" <<EOF
+#!/bin/bash
+printf '%s\n' "\$\$" > "$ctrl/pid.tmp.\$\$" && mv -f "$ctrl/pid.tmp.\$\$" "$ctrl/pid"
+echo started >> "$ctrl/runs"
+echo payload-stdout
+echo payload-stderr >&2
+sleep $secs
+EOF
+  echo "$ctrl/run.sh"
+}
+t_launch_ok() {
+  local ctrl; ctrl=$(new_ctrl launch_ok); local run; run=$(make_run "$ctrl")
+  local out; out=$(bash "$HELPERS/host-launch.sh" "$ctrl" t-abc -- "$run")
+  expect_eq rc "$?" 0
+  local pid; pid=$(printf '%s\n' "$out" | head -n 1 | sed 's/^PID //')
+  expect_eq first "$(printf '%s\n' "$out" | head -n 1)" "PID $pid"
+  expect_file "$ctrl/pid"
+  expect_eq pidfile "$(cat "$ctrl/pid")" "$pid"
+  expect_eq token "$(cat "$ctrl/token")" t-abc
+  kill -0 "$pid" 2>/dev/null || FAILED_MSG="${FAILED_MSG}pid $pid is not running; "
+  expect_nofile "$ctrl/.launch.lock"
+  BGPIDS+=("$pid")
+  kill "$pid" 2>/dev/null
+}
+t_launch_idempotent() {
+  local ctrl; ctrl=$(new_ctrl launch_idem); local run; run=$(make_run "$ctrl")
+  bash "$HELPERS/host-launch.sh" "$ctrl" t-abc -- "$run" > /dev/null
+  local pid; pid=$(cat "$ctrl/pid"); BGPIDS+=("$pid")
+  local out; out=$(bash "$HELPERS/host-launch.sh" "$ctrl" t-abc -- "$run")
+  expect_eq first "$(printf '%s\n' "$out" | head -n 1)" "PID $pid"
+  expect_eq second "$(printf '%s\n' "$out" | sed -n 2p)" "already launched"
+  expect_eq starts "$(wc -l < "$ctrl/runs" | tr -d ' ')" 1              # the payload ran exactly once
+  kill "$pid" 2>/dev/null
+}
+t_launch_reused_dir() {
+  # A ctrl dir is named after the handle, and handles restart at j1 when state.db is lost, so a later attempt can
+  # land in a directory a previous one filled. Adopting its pid reported a job COMPLETED that never ran (measured
+  # on drc, 2026-09-12): the token decides whose pid it is.
+  local ctrl; ctrl=$(new_ctrl launch_reuse); local run; run=$(make_run "$ctrl" 1)
+  bash "$HELPERS/host-launch.sh" "$ctrl" t-first -- "$run" > /dev/null
+  local first; first=$(cat "$ctrl/pid"); BGPIDS+=("$first")
+  wait_pid_gone "$first" 10 || FAILED_MSG="${FAILED_MSG}first payload still running; "
+  printf '{"v":2,"phase":"exited","rc":0}\n' > "$ctrl/status.json"      # the previous attempt's exit status
+  : > "$ctrl/cancel.requested"                                          # and its cancel flag
+  local out; out=$(bash "$HELPERS/host-launch.sh" "$ctrl" t-second -- "$run")
+  local second; second=$(cat "$ctrl/pid"); BGPIDS+=("$second")
+  expect_eq first_line "$(printf '%s\n' "$out" | head -n 1)" "PID $second"
+  [ "$second" != "$first" ] || FAILED_MSG="${FAILED_MSG}adopted the previous attempt pid $first; "
+  expect_eq token "$(cat "$ctrl/token")" t-second
+  expect_nofile "$ctrl/cancel.requested"                                # stale flags are cleared, not inherited
+  expect_eq starts "$(wc -l < "$ctrl/runs" | tr -d ' ')" 2              # the payload really ran again
+  expect_nofile "$ctrl/status.json"          # removed, so the tick cannot read the old attempt exit status
+  kill "$second" 2>/dev/null
+}
+t_launch_stdout_stderr() {
+  local ctrl; ctrl=$(new_ctrl launch_out); local run; run=$(make_run "$ctrl" 1)
+  SLURM_MCP_STDOUT="$ctrl/out.log" SLURM_MCP_STDERR="$ctrl/err.log" \
+    bash "$HELPERS/host-launch.sh" "$ctrl" t-abc -- "$run" > /dev/null
+  local pid; pid=$(cat "$ctrl/pid"); BGPIDS+=("$pid")
+  wait_pid_gone "$pid" 10 || FAILED_MSG="${FAILED_MSG}payload still running; "
+  expect_grep "$ctrl/out.log" payload-stdout
+  expect_grep "$ctrl/err.log" payload-stderr
+}
+t_launch_err2_no_ctrl() {
+  local out; out=$(bash "$HELPERS/host-launch.sh" "$TMP/does-not-exist" t-abc -- run.sh)
+  expect_eq rc "$?" 0                                                   # always exits 0; the caller parses line 1
+  expect_eq first "$(printf '%s\n' "$out" | head -n 1)" "ERR 2"
+}
+t_launch_err4_no_run() {
+  local ctrl; ctrl=$(new_ctrl launch_norun)
+  local out; out=$(bash "$HELPERS/host-launch.sh" "$ctrl" t-abc -- "$ctrl/missing.sh")
+  expect_eq first "$(printf '%s\n' "$out" | head -n 1)" "ERR 4"
+  expect_nofile "$ctrl/pid"
+  expect_nofile "$ctrl/.launch.lock"
+}
+t_launch_no_pidfile() {
+  # A run script that never records a pid: the launcher waits ~10 s, then reports what it started so the
+  # Monitor can still confirm the job from status.json (section 14.4).
+  local ctrl; ctrl=$(new_ctrl launch_nopid)
+  printf '#!/bin/bash\nsleep 20\n' > "$ctrl/run.sh"
+  local t0; t0=$(date +%s)
+  local out; out=$(bash "$HELPERS/host-launch.sh" "$ctrl" t-abc -- "$ctrl/run.sh")
+  local el=$(( $(date +%s) - t0 ))
+  local pid; pid=$(printf '%s\n' "$out" | head -n 1 | sed 's/^PID //'); BGPIDS+=("$pid")
+  expect_grep <(printf '%s\n' "$out") "^PID [0-9][0-9]*$"
+  expect_eq pidfile "$(cat "$ctrl/pid")" "$pid"
+  expect_grep <(printf '%s\n' "$out") "no pid file"
+  [ "$el" -ge 9 ] || FAILED_MSG="${FAILED_MSG}returned after ${el}s, expected >= 10; "
+  kill "$pid" 2>/dev/null
 }
 
 # --- runner ------------------------------------------------------------------------------------------

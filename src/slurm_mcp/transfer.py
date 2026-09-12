@@ -51,6 +51,8 @@ RESUME_MIN_BYTES = 64 * 1024 * 1024          # files at/above this resume by off
 MAX_FILES = 2000                             # hard caps per call
 MAX_BYTES = 2 * 1024 * 1024 * 1024
 IN_PROGRESS_S = 15                           # skip files modified in the last 15 s (cluster time)
+# The states after which a job writes nothing more, so a file it touched seconds ago is finished, not in flight.
+TERMINAL_STATE_NAMES = ("COMPLETED", "FAILED", "TIMEOUT", "OOM", "CANCELLED", "PREEMPTED", "NODE_FAIL", "LOST")
 QUOTA_HEADROOM = 1.2                         # refuse when free < 1.2 x delta
 DEFAULT_IGNORE = (".git/", "__pycache__/", "*.pyc", ".venv/", "node_modules/", ".slurm-mcp/", "wandb/", "*.ckpt")
 IGNORE_FILE = ".slurm-mcpignore"
@@ -570,6 +572,8 @@ class TransferManager:
                 continue
             files = bytes_ = skipped = 0
             tid = None
+            in_progress: list[str] = []
+            pending: list[tuple[list[str], str | None]] = []
             # outputs keep their layout relative to the job's workdir; logs land flat next to them, so a
             # collected job reads as "<name>-<handle>/slurm-<id>.out" and not a mirror of the remote tree.
             for globs_, rel in ((abs_globs, workdir), (log_globs, None)):
@@ -582,12 +586,33 @@ class TransferManager:
                     files += res.files_sent
                     bytes_ += res.bytes
                     skipped += res.files_skipped
-            if job.get("state") in ("COMPLETED", "FAILED", "TIMEOUT", "OOM", "CANCELLED", "PREEMPTED",
-                                    "NODE_FAIL"):
+                    if res.skipped_in_progress:
+                        pending.append((group, gbase))
+                        in_progress += list(res.skipped_in_progress)
+            terminal = str(job.get("state")) in TERMINAL_STATE_NAMES
+            # A terminal job writes nothing more, so "modified in the last 15 s" only means it finished a moment
+            # ago -- which on a machine with no scheduler is the normal case, since a job can start and end
+            # inside one tool call. Wait the quiet period out once, within the caller's own wait budget, instead
+            # of reporting "0 files" for outputs that are sitting right there.
+            if pending and terminal and wait_s > 0:
+                await asyncio.sleep(min(float(IN_PROGRESS_S) + 1.0, float(wait_s)))
+                in_progress = []
+                for group, gbase in pending:
+                    res = await self.download(job["cluster"], group, str(target), wait_s=wait_s,
+                                              progress=progress, handle=h, kind="collect", rel_base=gbase)
+                    tid = tid or res.transfer_id
+                    files += res.files_sent
+                    bytes_ += res.bytes
+                    in_progress += list(res.skipped_in_progress or [])
+            if terminal:
                 await self.store.write(lambda c, hh=h: self.store.update_job(c, hh, collected_ts=int(time.time())))
-            rows.append({"handle": h, "state": job.get("state"), "exit_code": job.get("exit_code"),
-                         "transfer_id": tid, "files": files, "bytes": bytes_,
-                         "skipped": skipped, "local_path": str(target)})
+            row: dict[str, Any] = {"handle": h, "state": job.get("state"), "exit_code": job.get("exit_code"),
+                                   "transfer_id": tid, "files": files, "bytes": bytes_,
+                                   "skipped": skipped, "local_path": str(target)}
+            if in_progress:
+                row["note"] = (f"{len(in_progress)} file(s) were still being written and were left behind "
+                               f"({', '.join(in_progress[:3])}); collect again to pick them up")
+            rows.append(row)
         return rows
 
     # -- shared --------------------------------------------------------------------------------------------

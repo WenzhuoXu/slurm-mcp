@@ -23,13 +23,17 @@ import asyncssh
 
 from . import placer
 from .clock import ClusterClock
-from .config import ClusterProfile, has_transfer_host, target_override, transfer_endpoint
+from .config import ClusterProfile, has_transfer_host, is_host, target_override, transfer_endpoint
 from .errors import SlurmMcpError, err
 from .events import EventBus
+from .host import HOST_PARTITION
+from .host import gpus as host_gpus
+from .host.client import HostClient
 from .models import (
-    Charge, ClusterRow, ClusterStatusResult, ClustersResult, ConfigResult, GresCount, ListingEntry, ListingResult,
-    MyJobs, NodeCounts, NotifyPolicy, PartitionInfo, PartitionLimits, PlacementPolicy, QueueRow, QuotaRow, ReadResult,
-    ReservationRow, RunCommandResult, TargetRow, TrackedCounts, WriteResult, parse_input,
+    Charge, ClusterRow, ClusterStatusResult, ClustersResult, ConfigResult, GpuProcRow, GpuRow, GresCount,
+    ListingEntry, ListingResult, MachineInfo, MyJobs, NodeCounts, NotifyPolicy, PartitionInfo, PartitionLimits,
+    PlacementPolicy, QueueRow, QuotaRow, ReadResult, ReservationRow, RunCommandResult, TargetRow, TrackedCounts,
+    WriteResult, parse_input,
 )
 from .slurm import commands
 from .slurm import parse as P
@@ -105,11 +109,17 @@ class ClusterRegistry:
         return self._transports[key]
 
     def client(self, name: str) -> SlurmClient:
+        """The client for one profile: a :class:`HostClient` for ``scheduler="none"``, else a ``SlurmClient``.
+
+        This is the only place the two kinds are chosen between. Everything below the scheduler (files,
+        transfers, ``run_command``) is inherited, so callers that do not touch the queue need no branch.
+        """
         profile = self.profile(name)
         if name not in self._clients:
             transfer = self.transport(name, "transfer") if has_transfer_host(profile) else None
-            self._clients[name] = SlurmClient(name, self.transport(name, "login"), transfer, self.clock(name),
-                                              lambda n=name: self.caps_cache.get(n))
+            cls = HostClient if is_host(profile) else SlurmClient
+            self._clients[name] = cls(name, self.transport(name, "login"), transfer, self.clock(name),
+                                      lambda n=name: self.caps_cache.get(n))
         return self._clients[name]
 
     async def close(self) -> None:
@@ -537,6 +547,31 @@ class Service:
                                                                             "group", "upload_root") else None))
         return out
 
+    def is_host(self, cluster: str) -> bool:
+        """True when this profile is a plain machine with no scheduler (design section 14)."""
+        return is_host(self.profile(cluster))
+
+    async def device_claims(self, cluster: str) -> dict[str, list[int]]:
+        """``{handle: [device indices]}`` this server has handed out on a machine (``kv.host_devices.<name>``)."""
+        try:
+            claims = await self.store.read(lambda c: self.store.kv_get(c, host_gpus.devices_key(cluster)))
+        except Exception:
+            return {}
+        return {str(k): [int(i) for i in (v or [])] for k, v in (claims or {}).items()}
+
+    async def host_devices(self, cluster: str, *, max_age_s: float = SNAPSHOT_MAX_AGE_S,
+                           ) -> tuple[list[dict[str, Any]], dict[int, str]]:
+        """``(devices, held)`` for a machine: the freshest device list we have plus who holds what.
+
+        Prefers the cached snapshot (the host tick refreshes it every tick) and falls back to the discovery
+        caps, so this never opens an SSH connection of its own.
+        """
+        snap = self._snapshots.get(cluster) or {}
+        devices = list(snap.get("gpus") or [])
+        if not devices:
+            devices = list((self.caps_cached(cluster) or {}).get("gpus") or [])
+        return devices, host_gpus.claims_to_held(await self.device_claims(cluster))
+
     async def clusters(self, refresh: bool = False) -> ClustersResult:
         """Section 4 ``clusters``: one row per profile; ``refresh=True`` re-runs discovery (read-only commands)."""
         rows: list[ClusterRow] = []
@@ -578,18 +613,39 @@ class Service:
                 warnings.append(f"monitor {monitor}: job states are only as fresh as the last tick "
                                 "(job_status(ids) reconciles the ids it is given)")
             last_tick = self.last_tick_local(name)
+            host = is_host(profile)
+            gpus_free = gpus_total = None
+            # Only report device counts once the machine has actually been looked at: "0 GPUs" and "not
+            # discovered yet" are very different answers.
+            if host and caps is not None:
+                devices, held = await self.host_devices(name)
+                gpus_total = len(devices)
+                gpus_free = sum(1 for g in devices
+                                if int(g.get("index", -1)) not in held
+                                and int(g.get("index", -1)) not in set(profile.gpus_exclude)
+                                and host_gpus.occupancy(g) is None)
             rows.append(ClusterRow(
-                name=name, host=profile.host, transfer_host=profile.transfer_host or profile.data_host,
+                name=name, host=profile.host, scheduler="none" if host else "slurm",
+                transfer_host=profile.transfer_host or profile.data_host,
                 connected=connected, auth_failed=auth_failed, reachable=reachable,
                 last_tick_age_s=round(time.time() - last_tick, 1) if last_tick else None,
                 tracked_jobs=await self._tracked_counts(name), su_balance=(caps or {}).get("su_balance"),
+                gpus_free=gpus_free, gpus_total=gpus_total,
                 quota=self._quota_rows(caps), monitor=monitor, warnings=warnings))
         parts = []
         for r in rows:
             state = "connected" if r.connected else ("unreachable" if r.reachable is False else "idle")
-            parts.append(f"{r.name} {state} ({r.tracked_jobs.running} running, {r.tracked_jobs.pending} pending)")
-        summary = f"{len(rows)} cluster(s): " + "; ".join(parts) if rows else \
-            "no clusters configured; add one with 'slurm-mcp cluster add NAME --host H --user U'"
+            extra = ""
+            if r.scheduler == "none":
+                extra = (f", {r.gpus_free}/{r.gpus_total} GPUs free" if r.gpus_total
+                         else ("" if r.gpus_total is None else ", no GPUs"))
+            parts.append(f"{r.name} {state} ({r.tracked_jobs.running} running, {r.tracked_jobs.pending} pending"
+                         f"{extra})")
+        # "cluster(s)" while they are all clusters, so the wording only changes for someone who has a machine.
+        noun = "cluster(s)" if all(r.scheduler == "slurm" for r in rows) else "host(s)"
+        summary = f"{len(rows)} {noun}: " + "; ".join(parts) if rows else \
+            "nothing configured; add a cluster with 'slurm-mcp cluster add NAME --host H --user U' or a " \
+            "machine with 'slurm-mcp host add NAME --host H --user U'"
         summary += f"; monitor {monitor}"
         return ClustersResult(summary=summary, unread_events=await self.unread(), clusters=rows, session_id=self.session_id,
                               next="cluster_status('<name>') for partitions and queue depth" if rows else None)
@@ -625,9 +681,14 @@ class Service:
     async def cluster_status(self, cluster: str, refresh: bool = False, detail: str = "partitions",
                              ) -> ClusterStatusResult:
         """Section 4 ``cluster_status`` from the discovery cache and the 60 s snapshot."""
-        if detail not in ("summary", "partitions", "queue", "targets", "full"):
-            raise err("E_INVALID_SPEC", f"detail must be summary|partitions|queue|targets|full, got {detail!r}")
+        if detail not in ("summary", "partitions", "queue", "targets", "full", "gpus"):
+            raise err("E_INVALID_SPEC",
+                      f"detail must be summary|partitions|gpus|queue|targets|full, got {detail!r}")
         profile = self.profile(cluster)
+        if is_host(profile):
+            return await self._host_status(cluster, profile, refresh=refresh, detail=detail)
+        if detail == "gpus":
+            detail = "partitions"         # a cluster reports its GPUs per partition (gres_types, *_by_gres)
         caps = await self.caps(cluster, refresh=refresh)
         snap = await self.snapshot(cluster, max_age_s=0 if refresh else SNAPSHOT_MAX_AGE_S)
         snap_parts: Mapping[str, Any] = snap.get("partitions") or {}
@@ -708,6 +769,119 @@ class Service:
                           f"helpers {caps.get('helper_sha8') or 'not deployed'}, caps {int(result.caps_age_s or 0)} s old")
         result.unread_events = await self.unread()
         result.next = "plan_job(job) to rank targets; submit_job(job) to run"
+        return result
+
+    # -- section 14: cluster_status for a machine ------------------------------------------------------------------
+
+    async def _host_running(self, cluster: str) -> list[dict[str, Any]]:
+        """The machine's live tracked jobs and allocations (ledger only, no SSH)."""
+        def fn(conn: Any) -> list[dict[str, Any]]:
+            return [dict(r) for r in self.store.list_jobs(
+                conn, cluster=cluster, states=[*QUEUED_STATES, *PENDING_STATES, *RUNNING_STATES],
+                order_by="created_local, handle")]
+        try:
+            return await self.store.read(fn)
+        except Exception:
+            return []
+
+    async def _host_status(self, cluster: str, profile: ClusterProfile, *, refresh: bool, detail: str,
+                           ) -> ClusterStatusResult:
+        """``cluster_status`` for a plain machine (design section 14.3): devices, load and who else is on it.
+
+        A machine has no partitions, no QOS, no SUs and no queue, so the partition table is empty and the GPU
+        table takes its place: per device what it is, how full it is, whether it is free, and when it is not,
+        who is using it -- which is the question that actually decides whether to start a job here.
+        """
+        caps = await self.caps(cluster, refresh=refresh)
+        snap = await self.snapshot(cluster, max_age_s=0 if refresh else SNAPSHOT_MAX_AGE_S)
+        devices = list(snap.get("gpus") or caps.get("gpus") or [])
+        held = host_gpus.claims_to_held(await self.device_claims(cluster))
+        excluded = set(profile.gpus_exclude)
+        me = caps.get("user")
+        rows: list[GpuRow] = []
+        others: set[str] = set()
+        for gpu in devices:
+            index = int(gpu.get("index", -1))
+            why = None
+            if index in excluded:
+                why = "excluded by the profile (gpus_exclude)"
+            elif index in held:
+                why = f"held by {held[index]}"
+            else:
+                why = host_gpus.occupancy(gpu)
+            procs = [GpuProcRow(pid=int(p["pid"]), user=p.get("user"),
+                                used_gb=round(float(p["used_mb"]) / 1024, 2) if isinstance(
+                                    p.get("used_mb"), (int, float)) else None,
+                                elapsed_s=p.get("elapsed_s"), command=(p.get("command") or None))
+                     for p in (gpu.get("processes") or [])]
+            others.update(p.user for p in procs if p.user and p.user != me)
+            rows.append(GpuRow(
+                index=index, name=gpu.get("name"),
+                mem_total_gb=_gb(gpu.get("mem_total_mb")), mem_used_gb=_gb(gpu.get("mem_used_mb")),
+                util_pct=gpu.get("util_pct"), temp_c=gpu.get("temp_c"), power_w=gpu.get("power_w"),
+                free=why is None, held_by=held.get(index), why_busy=why, processes=procs))
+        others.update(w["user"] for w in (caps.get("who") or []) if w.get("user") and w["user"] != me)
+        load = snap.get("load") or caps.get("load") or {}
+        mem = snap.get("mem") or caps.get("mem") or {}
+        free_count = sum(1 for r in rows if r.free)
+        machine = MachineInfo(
+            hostname=caps.get("hostname"), distro=(caps.get("os") or {}).get("distro"),
+            kernel=(caps.get("os") or {}).get("release"), cpu_model=(caps.get("cpu") or {}).get("model"),
+            cpu_count=(caps.get("cpu") or {}).get("count"),
+            mem_total_gb=_gb_from_kb(mem.get("total_kb")), mem_available_gb=_gb_from_kb(mem.get("available_kb")),
+            load_1=load.get("load_1"), load_5=load.get("load_5"), load_15=load.get("load_15"),
+            uptime_h=round(load["uptime_s"] / 3600, 1) if load.get("uptime_s") else None,
+            driver_version=caps.get("driver_version"), cuda_version=(caps.get("cuda") or {}).get("nvcc"),
+            cuda_toolkits=list((caps.get("cuda") or {}).get("toolkits") or []),
+            gpus_free=free_count, gpus_total=len(rows), other_users=sorted(others),
+            max_gpus=profile.max_gpus, gpus_excluded=sorted(excluded))
+        result = ClusterStatusResult(
+            summary="", cluster=cluster, scheduler="none", partitions=[], su_balance=None,
+            quota=self._quota_rows(caps), reservations_upcoming=[], slurm_version=None,
+            helper_version=caps.get("helper_sha8"), caps_age_s=caps_age_s(caps), machine=machine,
+            gpus=None if detail == "summary" else rows)
+        if detail in ("queue", "full"):
+            live = await self._host_running(cluster)
+            result.queue = [QueueRow(slurm_id=str(r.get("slurm_id") or "-"), name=r.get("name"),
+                                     partition=HOST_PARTITION, state=r.get("state"), reason=r.get("reason"),
+                                     handle=r.get("handle")) for r in live[:MAX_QUEUE_ROWS]]
+        if detail == "full":
+            result.config = {"cmd_timeout_s": caps.get("cmd_timeout_s"), "control_root": caps.get("control_root"),
+                             "remote_root": caps.get("remote_root") or profile.remote_root,
+                             "tools": caps.get("tools"), "cuda": caps.get("cuda"), "os": caps.get("os"),
+                             "gpus_exclude": sorted(excluded), "max_gpus": profile.max_gpus,
+                             "who": caps.get("who")}
+        # nvcc is often absent on a box where people install torch with its own CUDA runtime (drc, measured
+        # 2026-09-12), so name the newest toolkit directory instead of just saying "no nvcc".
+        cuda = f"CUDA {machine.cuda_version}" if machine.cuda_version else (
+            f"CUDA {machine.cuda_toolkits[-1].rsplit('cuda-', 1)[-1]} toolkit (no nvcc on PATH)"
+            if machine.cuda_toolkits and "cuda-" in machine.cuda_toolkits[-1] else "no nvcc")
+        disk = ", ".join(f"{q.path} {q.used_pct:.0f}% full" for q in result.quota
+                         if isinstance(q.used_pct, (int, float)) and q.used_pct >= 80) or None
+        bits = [f"{cluster} ({caps.get('hostname') or profile.host}): ",
+                f"{len(rows)} GPU{'s' if len(rows) != 1 else ''}"
+                f" ({free_count} free)" if rows else "no GPUs"]
+        if machine.cpu_count:
+            bits.append(f", {machine.cpu_count} cores")
+        if machine.load_1 is not None:
+            bits.append(f", load {machine.load_1:g}")
+        if machine.mem_total_gb:
+            bits.append(f", {machine.mem_total_gb:.0f} GB RAM ({machine.mem_available_gb:.0f} free)"
+                        if machine.mem_available_gb else f", {machine.mem_total_gb:.0f} GB RAM")
+        bits.append(f", {cuda}")
+        if machine.driver_version:
+            bits.append(f" driver {machine.driver_version}")
+        if disk:
+            bits.append(f", {disk}")
+        if others:
+            bits.append(f", also in use by {', '.join(sorted(others))}")
+        bits.append(f", helpers {caps.get('helper_sha8') or 'not deployed'}")
+        result.summary = "".join(bits)
+        result.unread_events = await self.unread()
+        busy = [r for r in rows if not r.free]
+        result.next = ("submit_job(job={...,'cluster':'%s'}) to run something, or allocate(cluster='%s', "
+                       "resources={'gpus':1}, hours=2) to hold a device" % (cluster, cluster)) if free_count \
+            else (f"no device is free: {busy[0].why_busy}" if busy else "the machine reports no GPUs")
         return result
 
     def _target_rows(self, cluster: str, profile: ClusterProfile, caps: Mapping[str, Any], policy: PlacementPolicy,
@@ -870,6 +1044,16 @@ def _tail(text: str, max_chars: int) -> tuple[str, bool]:
     if len(text) <= n:
         return text, False
     return text[-n:], True
+
+
+def _gb(mib: Any) -> float | None:
+    """MiB (as ``nvidia-smi`` reports it) -> GB, rounded for display."""
+    return round(float(mib) / 1024, 1) if isinstance(mib, (int, float)) else None
+
+
+def _gb_from_kb(kb: Any) -> float | None:
+    """kB (as ``/proc/meminfo`` reports it) -> GB, rounded for display."""
+    return round(float(kb) / 1024 / 1024, 1) if isinstance(kb, (int, float)) else None
 
 
 __all__ = ["ClusterRegistry", "Service", "RUN_COMMAND_MAX_CHARS", "RUN_COMMAND_MAX_TIMEOUT_S", "SNAPSHOT_MAX_AGE_S",

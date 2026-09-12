@@ -1,0 +1,6 @@
+CUDA_HOME=
+/usr/local/cuda
+/usr/local/cuda-12
+/usr/local/cuda-12.8
+/usr/local/cuda-13
+/usr/local/cuda-13.2

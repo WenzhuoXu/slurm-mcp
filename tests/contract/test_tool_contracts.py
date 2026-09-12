@@ -18,7 +18,7 @@ from slurm_mcp.server import INSTRUCTIONS, ServiceProxy, build_server
 from slurm_mcp.service import ClusterRegistry, Service
 from slurm_mcp.store import Store
 from slurm_mcp.tools import MAX_DESCRIPTION_CHARS
-from sshd_harness import SSH_PASSWORD, SSH_USER
+from sshd_harness import SSH_PASSWORD, SSH_USER, fake_host
 
 PHASE2_TOOLS: dict[str, type] = {
     "clusters": ClustersResult, "cluster_status": ClusterStatusResult, "run_command": RunCommandResult,
@@ -144,3 +144,64 @@ async def test_unbound_proxy_reports_starting_state():
     async with Client(server) as c:
         r = await c.call_tool("configure", {})
         assert not r.is_error and r.structured_content["placement"]["objective"] in ("balanced", "fastest", "cheapest")
+@pytest.fixture
+async def machine_world(tmp_path):
+    """The same world for a machine with no scheduler (design section 14): no SLURM on its PATH."""
+    async with fake_host("drc", gpus=2) as fh:
+        os.environ["SLURM_MCP_PASSWORD_DRC"] = SSH_PASSWORD
+        profile = ClusterProfile(name="drc", host=fh.host, user=SSH_USER, port=fh.port, auth="password",
+                                 scheduler="none", remote_root=fh.env["HOME"] + "/work")
+        store = Store(tmp_path / "host.db")
+        events = EventBus(store, session_id="hsess")
+        registry = ClusterRegistry({"drc": profile}, store)
+        service = Service(store, events, registry, "hsess")
+        await service.acquire_lease()
+        await service.start()
+        server = build_server(service)
+        try:
+            yield {"server": server, "service": service, "home": fh.env["HOME"], "machine": fh}
+        finally:
+            await service.stop()
+            await registry.close()
+            store.close()
+
+
+@pytest.mark.asyncio
+async def test_phase2_tools_keep_their_contract_on_a_machine(machine_world):
+  async with Client(machine_world["server"]) as c:
+    home = machine_world["home"]
+    schemas = {t.name: t.output_schema for t in (await c.list_tools()).tools}
+    calls = [
+        ("clusters", {"refresh": True}),
+        ("cluster_status", {"cluster": "drc", "detail": "gpus"}),
+        ("cluster_status", {"cluster": "drc", "detail": "full"}),
+        ("run_command", {"cluster": "drc", "command": "echo contract"}),
+        ("remote_write", {"cluster": "drc", "path": f"{home}/work/h.txt", "text": "a\nb\n"}),
+        ("remote_read", {"cluster": "drc", "path": f"{home}/work/h.txt", "tail_lines": 1}),
+        ("remote_ls", {"cluster": "drc", "path": f"{home}/work"}),
+    ]
+    for name, args in calls:
+        r = await c.call_tool(name, args)
+        assert not r.is_error, (name, r.content)
+        data = r.structured_content
+        assert isinstance(data, dict) and data.get("summary"), (name, data)
+        _validate_against_schema(schemas[name], data)
+        model = PHASE2_TOOLS[name].model_validate(data)
+        assert model.summary and isinstance(model.unread_events, int)
+        if name == "clusters":
+            row = next(x for x in data["clusters"] if x["name"] == "drc")
+            assert row["scheduler"] == "none" and row["gpus_total"] == 2
+        if name == "cluster_status" and args["detail"] == "gpus":
+            assert data["scheduler"] == "none" and len(data["gpus"]) == 2
+            assert data["machine"]["gpus_total"] == 2 and data["partitions"] == []
+            assert data["su_balance"] is None and data["slurm_version"] is None
+
+
+@pytest.mark.asyncio
+async def test_queue_only_tools_refuse_on_a_machine_with_a_coded_error(machine_world):
+  async with Client(machine_world["server"]) as c:
+    r = await c.call_tool("plan_job", {"job": {"name": "x", "command": "true",
+                                               "resources": {"time": "00:10:00"}}})
+    assert r.is_error and "E_NO_SCHEDULER:" in r.content[0].text and "fix:" in r.content[0].text
+    r = await c.call_tool("cluster_status", {"cluster": "drc", "detail": "sideways"})
+    assert r.is_error

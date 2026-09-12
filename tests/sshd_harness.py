@@ -35,10 +35,16 @@ TESTS_DIR = Path(__file__).resolve().parent
 FAKESLURM_DIR = TESTS_DIR / "fakeslurm"
 FAKESLURM_BIN = FAKESLURM_DIR / "bin"
 FAKESLURM_PY = FAKESLURM_DIR / "fakeslurm.py"
+FAKEHOST_DIR = TESTS_DIR / "fakehost"
+FAKEHOST_BIN = FAKEHOST_DIR / "bin"
 
 if str(FAKESLURM_DIR) not in sys.path:
     sys.path.insert(0, str(FAKESLURM_DIR))
 from fakeslurm import native_to_posix, posix_to_native  # noqa: E402
+
+if str(FAKEHOST_DIR) not in sys.path:
+    sys.path.insert(0, str(FAKEHOST_DIR))
+import fakehost  # noqa: E402
 
 SSH_USER = "tester"
 SSH_PASSWORD = "pw"
@@ -112,6 +118,30 @@ class FakeCluster:
         with open(self.state_path, encoding="utf-8") as fh:
             return json.load(fh)
 
+    # -- fake_host only: drive the machine's GPUs between ticks (design section 14.7) --------------------
+    def gpu_state(self) -> dict:
+        return self.state()
+
+    def set_gpu_state(self, **changes) -> dict:
+        """Patch the nvidia-smi stub's state: ``set_gpu_state(apps=[...])``, ``fail="..."``, ``gpus=[...]``."""
+        state = self.state()
+        state.update(changes)
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=1)
+        os.replace(tmp, self.state_path)
+        return state
+
+    def busy_gpu(self, index: int, *, pid: int = 318244, user: str = "someone-else", used: int = 17408) -> dict:
+        """Make one device look like someone else is training on it."""
+        state = self.state()
+        gpu = next(g for g in state["gpus"] if int(g["index"]) == index)
+        gpu["mem_used"] = used
+        gpu["util"] = 97
+        apps = list(state.get("apps") or [])
+        apps.append({"pid": pid, "used": used, "uuid": gpu["uuid"], "name": f"/home/{user}/.conda/bin/python"})
+        return self.set_gpu_state(gpus=state["gpus"], apps=apps)
+
     def drop_connections(self) -> None:
         """Forcibly close every server-side SSH connection (simulates a network drop)."""
         for conn in list(self.connections):
@@ -179,6 +209,56 @@ def _make_process_handler(fc: FakeCluster):
         process.exit(rc)
 
     return handle
+
+
+@contextlib.asynccontextmanager
+async def fake_host(name: str = "drc", *, gpus: int = 4, python: str | None = None):
+    """The same in-process SSH server, but a machine with no scheduler (design section 14).
+
+    No SLURM binary is on PATH -- that is the point -- and ``nvidia-smi`` is the stub in ``tests/fakehost/bin``
+    whose state file the test can edit between ticks (``fh.gpu_state()`` / ``fh.set_gpu_state()``) to make a
+    device busy, attach another user's process to it, or take the driver away.  Everything else is the real
+    thing: real bash, real files over SFTP, real processes started by ``host-launch.sh``.
+    """
+    python = python or sys.executable
+    bash = find_bash()
+    tmp = tempfile.mkdtemp(prefix="fakehost-")
+    home = os.path.join(tmp, "home")
+    os.makedirs(home)
+    state_path = os.path.join(tmp, "gpus.json")
+    fh = FakeCluster(host="127.0.0.1", port=0, home=home, state_path=state_path, cluster=name,
+                     python=python, bash=bash)
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump(fakehost.default_state(gpus), f, indent=1)
+    fh.env = {
+        "FAKEHOST_STATE": state_path,
+        "FAKEHOST_PYTHON": python.replace("\\", "/"),
+        "FAKESLURM_BASH": bash,
+        "PATH": _to_posix(str(FAKEHOST_BIN)) + os.pathsep + os.environ.get("PATH", ""),
+        "HOME": _to_posix(home),
+        "PWD": _to_posix(home),
+        "MSYS2_PATH_TYPE": "inherit",
+        "CHERE_INVOKING": "1",
+        "USER": SSH_USER,
+        "USERNAME": SSH_USER,
+    }
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    server = await asyncssh.listen(
+        "127.0.0.1", 0, server_host_keys=[key], server_factory=lambda: _Server(fh),
+        process_factory=_make_process_handler(fh), encoding=None,
+        sftp_factory=lambda chan: _PosixSFTPServer(chan, home), allow_scp=True)
+    fh.server = server
+    fh.port = server.sockets[0].getsockname()[1]
+    try:
+        yield fh
+    finally:
+        fh.drop_connections()
+        server.close()
+        try:
+            await asyncio.wait_for(server.wait_closed(), 5)
+        except Exception:
+            pass
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 @contextlib.asynccontextmanager

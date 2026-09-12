@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# fakehost shim: nvidia-smi for the host tests (design section 14).
+here="$(dirname "$0")"
+exec "${FAKEHOST_PYTHON:-${FAKESLURM_PYTHON:-python}}" "$here/../fakehost.py" "$@"

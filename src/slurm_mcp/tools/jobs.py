@@ -61,7 +61,12 @@ SUBMIT_DESC = (
     "carries slurm_id, submit_line, workdir, ctrl_dir and stdout_path; QUEUED means held locally by a pending cap; "
     "SUBMITTING with slurm_id=null means the reply was lost and the Monitor is confirming it (never resubmit). "
     "Definite sbatch errors raise E_QOS*/E_PARTITION*/E_ACCOUNT/... with a fix. hold=True submits with --hold. Then "
-    "wait_for_events(job_ids=[handle]) or job_status([handle])."
+    "wait_for_events(job_ids=[handle]) or job_status([handle]).\n"
+    "On a plain machine (job.cluster = a host added with 'slurm-mcp host add'; it is never chosen automatically) "
+    "there is no queue: the job starts at once with CUDA_VISIBLE_DEVICES pinned to resources.gpus devices nobody "
+    "else is using, state comes back RUNNING with a pid in slurm_id, and QUEUED means every device is busy (the "
+    "server starts it when one frees, naming the occupant in the queued event). partition/qos/account, array, "
+    "depends_on and nodes>1 do not apply there and are reported in warnings."
 )
 LIST_DESC = (
     "List tracked jobs from the ledger (no SSH): handle, kind, name, cluster, slurm_id, state (QUEUED/UPLOADING/"
@@ -102,7 +107,9 @@ CONTROL_DESC = (
     "outcomes, not errors. More than 10 ids require confirm=True (E_CONFIRM_REQUIRED). Runs a tick first when stale, "
     "and an immediate scancel is reconciled before returning, so 'cancelled' means the job is gone and not merely that "
     "scancel was sent: a job that had already ended comes back already_terminal, one still live comes back cancelling. "
-    "If the ledger could not be reconciled at all (another process holds the monitor lease) summary says so."
+    "If the ledger could not be reconciled at all (another process holds the monitor lease) summary says so. "
+    "On a plain machine cancel signals the process group instead (TERM, then KILL at hard_kill_ts) and frees the "
+    "GPUs it held; hold/release/requeue have no meaning there and come back as per-id E_NO_SCHEDULER."
 )
 
 

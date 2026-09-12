@@ -5,32 +5,75 @@ import argparse
 import asyncio
 import getpass
 import json
+import re
 import shlex
 import sys
 
 from . import credentials
-from .config import AUTH_METHODS, CONFIG_PATH, ClusterProfile, get_profile, load_profiles, save_profiles
+from .config import (AUTH_METHODS, CONFIG_PATH, SCHEDULERS, ClusterProfile, get_profile, load_profiles,
+                     save_profiles)
+
+
+def _int_list(text: str) -> list[int]:
+    """``"0,3"`` -> ``[0, 3]`` for the device-index options."""
+    try:
+        return sorted({int(p) for p in str(text).replace(" ", "").split(",") if p})
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected comma-separated device indices, got {text!r}") from None
+
+
+def _check_remote_path(value: str | None, option: str) -> None:
+    """Catch Git Bash path conversion before it lands in the config file.
+
+    MSYS rewrites an absolute POSIX argument into a Windows path, so ``--remote-root /home/me/work`` typed in Git
+    Bash arrives as ``C:/Program Files/Git/home/me/work`` and every remote path derived from it is nonsense. The
+    mangling is unmistakable, so refuse it with the two ways out instead of saving it.
+    """
+    if not value:
+        return
+    if re.match(r"^[A-Za-z]:[\\/]", value) or "/Git/" in value:
+        sys.exit(f"{option}={value!r} looks like a Windows path: Git Bash rewrote an absolute POSIX path.\n"
+                 f"Run it as  MSYS_NO_PATHCONV=1 slurm-mcp ... {option} /your/remote/path\n"
+                 f"or use PowerShell, where no such conversion happens.")
 
 
 def _cmd_cluster_add(a):
     profiles = load_profiles()
     if a.name in profiles and not a.force:
         sys.exit(f"cluster {a.name!r} already exists (use --force to overwrite)")
+    _check_remote_path(a.remote_root, "--remote-root")
+    scheduler = getattr(a, "scheduler", "slurm")
     p = ClusterProfile(name=a.name, host=a.host, user=a.user, port=a.port, auth=a.auth,
                        key_path=a.key, data_host=a.data_host, remote_root=a.remote_root,
-                       default_account=a.account, default_partition=a.partition)
-    p.validate()
+                       default_account=a.account, default_partition=a.partition, scheduler=scheduler,
+                       gpus_exclude=list(getattr(a, "gpus_exclude", None) or []),
+                       max_gpus=getattr(a, "max_gpus", None))
+    try:
+        p.validate()
+    except ValueError as e:
+        sys.exit(f"invalid profile: {e}")
     profiles[a.name] = p
     save_profiles(profiles)
-    print(f"saved cluster {a.name!r} -> {CONFIG_PATH}")
+    kind = "machine (no scheduler)" if scheduler == "none" else "cluster"
+    print(f"saved {kind} {a.name!r} -> {CONFIG_PATH}")
     if p.auth == "password" and not credentials.has_password(p):
         print(f"next: slurm-mcp auth set {a.name}")
+
+
+def _cmd_host_add(a):
+    """``host add`` is ``cluster add --scheduler none``: a plain SSH machine, no queue."""
+    a.scheduler = "none"
+    a.account = None
+    a.partition = None
+    _cmd_cluster_add(a)
 
 
 def _cmd_cluster_list(a):
     profiles = load_profiles()
     if not profiles:
-        print("no clusters configured; add one with: slurm-mcp cluster add NAME --host H --user U")
+        print("nothing configured yet:")
+        print("  a SLURM cluster: slurm-mcp cluster add NAME --host H --user U")
+        print("  a plain machine: slurm-mcp host add NAME --host H --user U")
         return
     for name, p in sorted(profiles.items()):
         if p.auth == "password":
@@ -38,6 +81,12 @@ def _cmd_cluster_list(a):
         else:
             cred = p.auth
         extra = f"  data_host={p.data_host}" if p.data_host else ""
+        if p.scheduler == "none":
+            extra += "  scheduler=none"
+            if p.gpus_exclude:
+                extra += f" gpus_exclude={','.join(str(i) for i in p.gpus_exclude)}"
+            if p.max_gpus is not None:
+                extra += f" max_gpus={p.max_gpus}"
         print(f"{name:12s} {p.user}@{p.host}:{p.port}  auth={p.auth} [{cred}]{extra}")
 
 
@@ -76,11 +125,16 @@ def _cmd_auth_status(a):
 
 
 async def _test(name: str) -> int:
+    """Connect and report what the far end is. A machine is asked about its GPUs, a cluster about SLURM."""
+    from .config import is_host
     from .transport import SSHTransport
 
     p = get_profile(name)
+    probe = ("echo OK; hostname -f; whoami; nvidia-smi --query-gpu=index,name,memory.used,memory.total "
+             "--format=csv,noheader 2>/dev/null || echo 'no nvidia-smi'") if is_host(p) else \
+            "echo OK; hostname -f; whoami; sinfo --version"
     async with SSHTransport(p) as t:
-        r = await t.run("echo OK; hostname -f; whoami; sinfo --version", timeout=60)
+        r = await t.run(probe, timeout=60)
         print(r.stdout.strip())
         if r.stderr.strip():
             print(r.stderr.strip(), file=sys.stderr)
@@ -184,12 +238,40 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--remote-root", help="default remote directory for uploaded work")
     add.add_argument("--account", help="default SLURM account (-A)")
     add.add_argument("--partition", help="default SLURM partition (-p)")
+    add.add_argument("--scheduler", choices=SCHEDULERS, default="slurm",
+                     help="'none' for a plain SSH machine with no queue (same as 'slurm-mcp host add')")
+    add.add_argument("--gpus-exclude", type=_int_list, default=None, metavar="0,3",
+                     help="scheduler=none: device indices slurm-mcp never picks (e.g. a display GPU)")
+    add.add_argument("--max-gpus", type=int, default=None,
+                     help="scheduler=none: never hold more than this many of the machine's GPUs at once")
     add.add_argument("--force", action="store_true")
     add.set_defaults(fn=_cmd_cluster_add)
     c.add_parser("list").set_defaults(fn=_cmd_cluster_list)
     rm = c.add_parser("remove")
     rm.add_argument("name")
     rm.set_defaults(fn=_cmd_cluster_remove)
+
+    h = sub.add_parser("host", help="manage plain SSH machines (no scheduler)").add_subparsers(dest="sub",
+                                                                                              required=True)
+    hadd = h.add_parser("add", help="add a machine: slurm-mcp host add drc --host drc.example.edu --user me")
+    hadd.add_argument("name")
+    hadd.add_argument("--host", required=True)
+    hadd.add_argument("--user", required=True)
+    hadd.add_argument("--port", type=int, default=22)
+    hadd.add_argument("--auth", choices=AUTH_METHODS, default="password")
+    hadd.add_argument("--key", help="private key path (auth=key)")
+    hadd.add_argument("--data-host", help="dedicated data transfer host, when the machine has one")
+    hadd.add_argument("--remote-root", help="where work goes on the machine (default $HOME)")
+    hadd.add_argument("--gpus-exclude", type=_int_list, default=None, metavar="0,3",
+                      help="device indices slurm-mcp never picks (e.g. the one driving a display)")
+    hadd.add_argument("--max-gpus", type=int, default=None,
+                      help="never hold more than this many of the machine's GPUs at once")
+    hadd.add_argument("--force", action="store_true")
+    hadd.set_defaults(fn=_cmd_host_add)
+    h.add_parser("list", help="same as 'cluster list'").set_defaults(fn=_cmd_cluster_list)
+    hrm = h.add_parser("remove")
+    hrm.add_argument("name")
+    hrm.set_defaults(fn=_cmd_cluster_remove)
 
     au = sub.add_parser("auth", help="store / clear passwords in the OS keyring")
     au = au.add_subparsers(dest="sub", required=True)

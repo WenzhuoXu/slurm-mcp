@@ -1,7 +1,8 @@
-"""Remote helper bundle (design section 7): ``wrap.sh``, ``submit.sh``, ``alloc-agent.sh`` as package data.
+"""Remote helper bundle (design section 7): ``wrap.sh``, ``submit.sh``, ``alloc-agent.sh``, ``host-launch.sh``
+as package data.
 
-``bundle_sha8()`` is the first 8 hex chars of ``sha256(wrap.sh + submit.sh + alloc-agent.sh)`` (bytes, in
-that order); the bundle is deployed to ``<control_root>/bin/<sha8>/`` and ``<control_root>/bin/VERSION``
+``bundle_sha8()`` is the first 8 hex chars of ``sha256`` over every helper's bytes concatenated in
+``BUNDLE_FILES`` order; the bundle is deployed to ``<control_root>/bin/<sha8>/`` and ``<control_root>/bin/VERSION``
 holds the sha8 (section 6.1 "Helper deploy"). Imports nothing from the package.
 """
 from __future__ import annotations
@@ -11,7 +12,7 @@ from importlib import resources
 from pathlib import Path
 
 # Order matters: it is the concatenation order of the sha256 (design section 7).
-BUNDLE_FILES: tuple[str, ...] = ("wrap.sh", "submit.sh", "alloc-agent.sh")
+BUNDLE_FILES: tuple[str, ...] = ("wrap.sh", "submit.sh", "alloc-agent.sh", "host-launch.sh")
 
 
 def helper_path(name: str) -> Path:
@@ -32,7 +33,7 @@ def read_helper(name: str) -> str:
 
 
 def bundle_bytes() -> bytes:
-    """``wrap.sh + submit.sh + alloc-agent.sh`` concatenated in ``BUNDLE_FILES`` order."""
+    """Every helper concatenated in ``BUNDLE_FILES`` order (the sha8 changes when any of them changes)."""
     return b"".join(read_helper_bytes(n) for n in BUNDLE_FILES)
 
 
