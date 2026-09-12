@@ -33,6 +33,7 @@ from slurm_mcp.server import build_server
 from slurm_mcp.service import ClusterRegistry, Service
 from slurm_mcp.store import Store
 from slurm_mcp.submitter import Submitter
+import fakehost
 from sshd_harness import SSH_PASSWORD, SSH_USER, fake_host
 
 HOST = "drc"
@@ -517,3 +518,49 @@ async def test_collect_right_after_a_job_finishes_still_gets_the_outputs(machine
         assert out["jobs"][0]["files"] >= 1, f"{out['summary']} / {out['jobs'][0].get('note')}"
         got = {p.name: p.read_text(encoding="utf-8").strip() for p in local.rglob("fresh.txt")}
         assert got and list(got.values())[0] == "fresh", got
+@pytest.mark.asyncio
+async def test_devices_added_after_startup_are_used_without_a_restart(tmp_path):
+    """Someone plugs two more cards into the machine while the server is up (design section 14.3).
+
+    The device list a decision is made from is the tick's snapshot, not the 24 h discovery cache, so new GPUs
+    become usable as soon as a tick sees them -- no restart, no refresh flag. Only the summary figures that come
+    from discovery (gpu_count, driver version, CUDA) wait for a refresh, and this pins that difference too.
+    """
+    async with fake_host(HOST, gpus=2) as machine:
+        async with World(tmp_path, machine) as w, Client(w.server) as c:
+            before = await call(c, "clusters", {"refresh": True})
+            row = next(r for r in before["clusters"] if r["name"] == HOST)
+            assert (row["gpus_free"], row["gpus_total"]) == (2, 2), row
+
+            # two more cards appear, keeping the first two exactly as they were
+            state = machine.gpu_state()
+            grown = fakehost.default_state(4)
+            grown["gpus"][0], grown["gpus"][1] = state["gpus"][0], state["gpus"][1]
+            machine.set_gpu_state(gpus=grown["gpus"])
+
+            await w.tick()                      # what the monitor loop does on its own
+            after = await call(c, "clusters", {})        # no refresh flag
+            row = next(r for r in after["clusters"] if r["name"] == HOST)
+            assert (row["gpus_free"], row["gpus_total"]) == (4, 4), row
+
+            st = await call(c, "cluster_status", {"cluster": HOST, "detail": "gpus"})
+            assert [g["index"] for g in st["gpus"]] == [0, 1, 2, 3]
+            assert st["machine"]["gpus_total"] == 4
+            # the discovery cache is still the old machine, and that is the documented difference
+            assert (w.service.caps_cached(HOST) or {})["gpu_count"] == 2
+
+            # a job can have a device that did not exist when the server started
+            claimed = await w.service.device_claims(HOST)
+            r = await call(c, "submit_job", {"job": spec(command='echo "CVD=$CUDA_VISIBLE_DEVICES"', gpus=3),
+                                            "wait_s": 30})
+            assert r["state"] == "RUNNING", r["summary"]
+            claimed = (await w.service.device_claims(HOST))[r["handle"]]
+            assert len(claimed) == 3, claimed                 # impossible on the 2-GPU machine it started with
+            await w.tick_until(r["handle"], ("COMPLETED",))
+            logs = await call(c, "job_logs", {"id": r["handle"]})
+            assert f"CVD={','.join(str(d) for d in claimed)}" in logs["out"]["text"]
+
+            # a refresh brings the discovery figures in line too
+            fresh = await call(c, "cluster_status", {"cluster": HOST, "refresh": True})
+            assert fresh["machine"]["gpus_total"] == 4
+            assert (w.service.caps_cached(HOST) or {})["gpu_count"] == 4
