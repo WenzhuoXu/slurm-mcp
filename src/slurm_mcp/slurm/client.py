@@ -732,15 +732,20 @@ def parse_discovery(sections: Mapping[str, tuple[list[str], int | None]], profil
     if home:
         roles[home] = "home"
     df = P.parse_df(_sec(sections, "DF"), roles)
+    df = P.apply_quota_limits(df, getattr(profile, "quota_limits", None) or {}, P.parse_du(_sec(sections, "DU")),
+                              home, roles)
     preference = ("home", "remote_root", "project", "control_root", "upload_root")
     by_role = {r: p for p, r in roles.items()}
+    claimed = {path for r in df for path in (r.get("paths") or []) if path}
     for row in df:
         if row.get("role") is None:
-            # captures without the appended path report the mount point: match the role paths by prefix
+            # captures without the appended path report the mount point: match the role paths by prefix,
+            # except a path that already has a row of its own (a quota_limits split-off such as /home/wxu2)
             mount = str(row.get("mount") or "").rstrip("/")
+            mine = set(row.get("paths") or [])
             for role in preference:
                 p = by_role.get(role)
-                if p and mount and (p == mount or p.startswith(mount + "/")):
+                if p and mount and (p == mount or p.startswith(mount + "/")) and (p not in claimed or p in mine):
                     row["role"] = role
                     break
             else:

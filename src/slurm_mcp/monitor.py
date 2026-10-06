@@ -1596,7 +1596,9 @@ class Monitor:
             hint = "check the network; the Monitor retries with backoff"
             try:
                 transport = self.service.transport(cluster)
-                if not await transport.tcp_probe():
+                if transport.proxied:          # no TCP to probe: the proxy's own last words are the diagnosis
+                    hint = transport.proxy_hint() or f"the proxy command for {profile.host} failed; see the server log"
+                elif not await transport.tcp_probe():
                     hint = profile.requires_vpn_hint or f"{profile.host}:{profile.port or 22} does not accept TCP; VPN or outage?"
             except Exception:
                 pass

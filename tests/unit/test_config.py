@@ -173,6 +173,45 @@ def test_save_then_load_roundtrip_all_fields(tmp_path):
     assert loaded.poll == {"base_s": 45, "min_s": 30, "max_s": 120}
 
 
+def test_proxy_command_normalised_and_validated():
+    cmd = ["gcloud", "compute", "start-iap-tunnel", "%h", "%p", "--listen-on-stdin"]
+    p = minimal(proxy_command=cmd)
+    p.validate()
+    assert p.proxy_command == cmd
+    assert minimal().proxy_command is None and minimal(proxy_command=[]).proxy_command is None
+    with pytest.raises(ValueError, match="non-empty"):
+        minimal(proxy_command=["gcloud", " "]).validate()
+    with pytest.raises(ValueError, match="exclusive"):
+        minimal(proxy_command=cmd, requires_vpn_hint="connect the VPN").validate()
+    minimal(proxy_command=cmd, scheduler="none").validate()     # a proxied plain machine is fine too
+
+
+def test_quota_limits_and_notes_normalised_validated_and_saved(tmp_path):
+    p = minimal(quota_limits={"$HOME": "25", "/project/flame/me": 100}, notes=[" collect results weekly ", ""])
+    p.validate()
+    assert p.quota_limits == {"$HOME": 25.0, "/project/flame/me": 100.0} and p.notes == ["collect results weekly"]
+    assert minimal().quota_limits == {} and minimal().notes == []
+    with pytest.raises(ValueError, match="positive"):
+        minimal(quota_limits={"$HOME": 0}).validate()
+    with pytest.raises(ValueError, match="positive"):
+        minimal(quota_limits={" ": 25}).validate()
+    cfg = tmp_path / "config.json"
+    save_profiles({"c": p}, cfg)
+    assert load_profiles(cfg)["c"] == p
+    cfg.write_text(json.dumps({"clusters": {"old": {"host": "h", "user": "u"}}}), encoding="utf-8")
+    assert load_profiles(cfg)["old"].quota_limits == {} and load_profiles(cfg)["old"].notes == []
+
+
+def test_proxy_command_roundtrip_and_legacy_default(tmp_path):
+    cfg = tmp_path / "config.json"
+    p = minimal(name="orchard", auth="key", key_path="~/.ssh/google_compute_engine",
+                proxy_command=["C:\\sdk\\bin\\gcloud.cmd", "compute", "start-iap-tunnel", "%h", "%p"])
+    save_profiles({"orchard": p}, cfg)
+    assert load_profiles(cfg)["orchard"] == p
+    cfg.write_text(json.dumps({"clusters": {"old": {"host": "h", "user": "u"}}}), encoding="utf-8")
+    assert load_profiles(cfg)["old"].proxy_command is None
+
+
 def test_load_missing_file_returns_empty(tmp_path):
     assert load_profiles(tmp_path / "none.json") == {}
 

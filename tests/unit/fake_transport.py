@@ -14,7 +14,7 @@ from slurm_mcp.config import ClusterProfile
 from slurm_mcp.transport import CommandResult
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
-USERS = {"trace": ("wxu2", "biosimmlab"), "bridges2": ("wxu7", "mch250030p")}
+USERS = {"trace": ("wxu2", "biosimmlab"), "bridges2": ("wxu7", "mch250030p"), "orchard": ("wxu2", "ccm")}
 
 Handler = Callable[[str], "CommandResult | Exception | None"]
 
@@ -28,7 +28,7 @@ def fixture_lines(cluster: str, name: str) -> list[str]:
 
 
 def framed_discovery(cluster: str, *, helper: str | None = None, cap_o: bool = True, balance: list[str] | None = None,
-                     env_line: str | None = None) -> str:
+                     env_line: str | None = None, du: list[str] | None = None) -> str:
     """A ``::ENV .. ::END`` probe built from the captured fixtures (the design-form sections where captures differ)."""
     user, account = USERS[cluster]
     lines: list[str] = ["::ENV"]
@@ -44,6 +44,8 @@ def framed_discovery(cluster: str, *, helper: str | None = None, cap_o: bool = T
               "::TOOLS", *fixture_lines(cluster, "tools.out"),
               "::CAP_O", "rc=0" if cap_o else "rc=1",
               "::DF", *fixture_lines(cluster, "df_home.out")]
+    if du is not None:
+        lines += ["::DU", *du]
     if balance is not None:
         lines += ["::BALANCE", *balance]
     lines += ["::HELPER"] + ([helper] if helper else []) + ["::END"]
@@ -196,7 +198,12 @@ def profile_for(cluster: str, **kw: Any) -> ClusterProfile:
                                              default_account="mch250030p", partition_groups=[["GPU-small", "GPU-shared"]],
                                              no_mem_flag=["RM-shared"], su_rates={"gpu:h100-80": 2, "gpu:*": 1, "cpu": 1},
                                              balance_command="projects",
-                                             balance_regex=r"(?P<left>[\d,]+)\s*/\s*(?P<total>[\d,]+)\s*SU")}[cluster]
+                                             balance_regex=r"(?P<left>[\d,]+)\s*/\s*(?P<total>[\d,]+)\s*SU"),
+                            "orchard": dict(name="orchard", host="orchard-login-001", user="wxu2", auth="key",
+                                            key_path="~/.ssh/google_compute_engine", default_account="ccm",
+                                            proxy_command=["gcloud.cmd", "compute", "start-iap-tunnel", "%h", "%p",
+                                                           "--listen-on-stdin", "--zone", "us-central1-c",
+                                                           "--project", "cmu-gpu-cloud"])}[cluster]
     base.update(kw)
     return ClusterProfile(**base)
 

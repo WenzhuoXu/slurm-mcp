@@ -17,7 +17,8 @@ from ..slurm.commands import effective_control_root
 # The framing, the control-dir files and the allocation command results are read by exactly the same parsers as
 # on a cluster, and re-exported here so ``host.client`` has one parse module to talk to.
 from ..slurm.parse import (
-    parse_cmds, parse_df, parse_env, parse_files, parse_now, parse_sections, parse_tools,
+    apply_quota_limits, parse_cmds, parse_df, parse_du, parse_env, parse_files, parse_now, parse_sections,
+    parse_tools,
 )
 
 # What nvidia-smi prints instead of a number. Anything in here (or empty) parses to None.
@@ -317,7 +318,8 @@ def parse_discovery(sections: Mapping[str, tuple[list[str], int | None]], profil
         "cuda": parse_cuda(sec("CUDA")),
         "tools": parse_tools(sec("TOOLS")),
         "who": parse_who(sec("WHO")),
-        "df": parse_df(sec("DF"), roles),
+        "df": apply_quota_limits(parse_df(sec("DF"), roles), getattr(profile, "quota_limits", None) or {},
+                                 parse_du(sec("DU")), home, roles),
         "control_root": croot,
         "remote_root": getattr(profile, "remote_root", None),
         "cmd_timeout_s": int(timeout) if timeout else DEFAULT_CMD_TIMEOUT_S,
@@ -335,12 +337,16 @@ def parse_discovery(sections: Mapping[str, tuple[list[str], int | None]], profil
                  if k in ("home", "user", "hostname", "group", "groups", "project", "scratch", "local",
                           "remote_now", "tz_offset_s")})
     by_role = {r: p for p, r in roles.items()}
+    claimed = {path for r in caps["df"] for path in (r.get("paths") or []) if path}
     for row in caps["df"]:
         if row.get("role") is None:
+            # mount-point rows take a role by prefix, except for a path that already has a row of its own
+            # (a quota_limits split-off such as /home/me)
             mount = str(row.get("mount") or "").rstrip("/")
+            mine = set(row.get("paths") or [])
             for role in DF_ROLE_PREFERENCE:
                 p = by_role.get(role)
-                if p and mount and (p == mount or p.startswith(mount + "/")):
+                if p and mount and (p == mount or p.startswith(mount + "/")) and (p not in claimed or p in mine):
                     row["role"] = role
                     break
             else:

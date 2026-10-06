@@ -175,6 +175,8 @@ class TransferManager:
                       f"{destination} on {cluster} has {_fmt_bytes(free)} free ({row.get('used_pct')}% used) but "
                       f"the upload needs {_fmt_bytes(need_bytes)}; largest: {top}",
                       fix="delete files, pick another destination, or narrow the upload with ignore patterns")
+        if row.get("kb_used") is None or row.get("kb_total") is None:   # a quota limit whose du timed out
+            return None
         after = (int(row["kb_used"]) * 1024 + need_bytes) / max(1.0, int(row["kb_total"]) * 1024) * 100.0
         return round(after, 1)
 

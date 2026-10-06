@@ -363,6 +363,7 @@ class QuotaRow(BaseModel):
     used_pct: Optional[float] = None
     free_gb: Optional[float] = None
     role: Optional[QuotaRole] = None
+    limit_gb: Optional[float] = None    # a per-user quota from profile.quota_limits (df sees only the volume)
 
 
 class ClusterRow(BaseModel):

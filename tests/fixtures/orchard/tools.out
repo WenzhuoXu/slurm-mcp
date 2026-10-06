@@ -1,0 +1,17 @@
+sbatch=/usr/local/bin/sbatch
+squeue=/usr/local/bin/squeue
+sacct=/usr/local/bin/sacct
+sinfo=/usr/local/bin/sinfo
+scontrol=/usr/local/bin/scontrol
+scancel=/usr/local/bin/scancel
+sprio=/usr/local/bin/sprio
+sshare=/usr/local/bin/sshare
+sacctmgr=/usr/local/bin/sacctmgr
+seff=/usr/local/bin/seff
+sstat=/usr/local/bin/sstat
+tar=/usr/bin/tar
+jq=/usr/bin/jq
+rsync=/usr/bin/rsync
+python3=/usr/bin/python3
+flock=/usr/bin/flock
+timeout=/usr/bin/timeout

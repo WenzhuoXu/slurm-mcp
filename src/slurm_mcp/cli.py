@@ -5,9 +5,12 @@ import argparse
 import asyncio
 import getpass
 import json
+import os
 import re
 import shlex
+import shutil
 import sys
+from pathlib import Path
 
 from . import credentials
 from .config import (AUTH_METHODS, CONFIG_PATH, SCHEDULERS, ClusterProfile, get_profile, load_profiles,
@@ -37,17 +40,83 @@ def _check_remote_path(value: str | None, option: str) -> None:
                  f"or use PowerShell, where no such conversion happens.")
 
 
+def _split_command(text: str) -> list[str]:
+    """Split ``--proxy-command`` the way a shell would.
+
+    On Windows a backslash is a path separator, not an escape, so the split is the non-POSIX one there and the
+    quotes it leaves on a token are stripped by hand: ``"C:\\Program Files\\x\\gcloud.cmd" compute ...``.
+    """
+    if os.name != "nt":
+        return shlex.split(text)
+    out: list[str] = []
+    for tok in shlex.split(text, posix=False):
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in "\"'":
+            tok = tok[1:-1]
+        out.append(tok)
+    return out
+
+
+def find_gcloud() -> str | None:
+    """The gcloud launcher: PATH first, then the Cloud SDK's default install folders on Windows."""
+    found = shutil.which("gcloud")
+    if found:
+        return found
+    if os.name == "nt":
+        for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles(x86)"),
+                     os.environ.get("ProgramFiles")):
+            cand = Path(base) / "Google" / "Cloud SDK" / "google-cloud-sdk" / "bin" / "gcloud.cmd" if base else None
+            if cand and cand.exists():
+                return str(cand)
+    return None
+
+
+def iap_proxy_command(gcloud: str, project: str, zone: str) -> list[str]:
+    """The Identity-Aware Proxy tunnel Google documents as an SSH ``ProxyCommand`` for VMs with no public SSH
+    (CMU Orchard is one): ``gcloud compute start-iap-tunnel <host> <port> --listen-on-stdin``."""
+    return [gcloud, "compute", "start-iap-tunnel", "%h", "%p", "--listen-on-stdin", "--zone", zone,
+            "--project", project]
+
+
+def _proxy_command_from_args(a) -> list[str] | None:
+    """``--proxy-command`` verbatim, or the gcloud IAP tunnel composed from ``--iap-tunnel``."""
+    proxy = _split_command(a.proxy_command) if getattr(a, "proxy_command", None) else None
+    if not getattr(a, "iap_tunnel", False):
+        return proxy
+    if proxy:
+        sys.exit("--iap-tunnel composes the proxy command itself; drop --proxy-command")
+    if not (a.gcloud_project and a.gcloud_zone):
+        sys.exit("--iap-tunnel needs --gcloud-project and --gcloud-zone (the VM's project and zone)")
+    gcloud = a.gcloud or find_gcloud()
+    if not gcloud:
+        sys.exit("gcloud not found on PATH or in the Cloud SDK's default folder: install the Google Cloud CLI "
+                 "(https://cloud.google.com/sdk/docs/install-sdk) or pass --gcloud PATH")
+    if a.auth == "password" and not a.key:
+        key = Path.home() / ".ssh" / "google_compute_engine"
+        if key.exists():
+            a.auth, a.key = "key", str(key)
+            print(f"auth=key with the key gcloud generated: {key}")
+        else:
+            print(f"note: {key} does not exist yet; run 'gcloud compute ssh {a.host} --tunnel-through-iap "
+                  f"--zone {a.gcloud_zone} --project {a.gcloud_project}' once to create and register it, "
+                  f"or pass --auth key --key PATH")
+    return iap_proxy_command(gcloud, a.gcloud_project, a.gcloud_zone)
+
+
 def _cmd_cluster_add(a):
     profiles = load_profiles()
     if a.name in profiles and not a.force:
         sys.exit(f"cluster {a.name!r} already exists (use --force to overwrite)")
     _check_remote_path(a.remote_root, "--remote-root")
+    _check_remote_path(getattr(a, "control_root", None), "--control-root")
     scheduler = getattr(a, "scheduler", "slurm")
+    proxy = _proxy_command_from_args(a)
     p = ClusterProfile(name=a.name, host=a.host, user=a.user, port=a.port, auth=a.auth,
                        key_path=a.key, data_host=a.data_host, remote_root=a.remote_root,
                        default_account=a.account, default_partition=a.partition, scheduler=scheduler,
                        gpus_exclude=list(getattr(a, "gpus_exclude", None) or []),
-                       max_gpus=getattr(a, "max_gpus", None))
+                       max_gpus=getattr(a, "max_gpus", None), proxy_command=proxy,
+                       control_root=getattr(a, "control_root", None), quota_limits=_quota_limits_from_args(a),
+                       notes=list(getattr(a, "note", None) or []))
     try:
         p.validate()
     except ValueError as e:
@@ -56,8 +125,49 @@ def _cmd_cluster_add(a):
     save_profiles(profiles)
     kind = "machine (no scheduler)" if scheduler == "none" else "cluster"
     print(f"saved {kind} {a.name!r} -> {CONFIG_PATH}")
+    if proxy:
+        print(f"  reached through: {' '.join(proxy)}")
     if p.auth == "password" and not credentials.has_password(p):
         print(f"next: slurm-mcp auth set {a.name}")
+
+
+def _quota_limits_from_args(a) -> dict[str, float]:
+    """``--quota-limit PATH=GB`` (repeatable) -> ``{path: GB}``; ``$HOME``/``~`` are expanded on the cluster."""
+    out: dict[str, float] = {}
+    for item in getattr(a, "quota_limit", None) or []:
+        path, sep, gb = str(item).rpartition("=")
+        if not sep or not path.strip():
+            sys.exit(f"--quota-limit expects PATH=GB (e.g. '$HOME=25'), got {item!r}")
+        try:
+            out[path.strip()] = float(gb)
+        except ValueError:
+            sys.exit(f"--quota-limit {item!r}: {gb!r} is not a number of GB")
+    return out
+
+
+def _add_storage_args(p: argparse.ArgumentParser) -> None:
+    """Where control files go, the quotas df cannot see, and standing notes about the storage."""
+    p.add_argument("--control-root", help="where slurm-mcp keeps its control files (default <remote-root>/.slurm-mcp "
+                                          "or $HOME/.slurm-mcp); put it on a filesystem that is not purged")
+    p.add_argument("--quota-limit", action="append", metavar="PATH=GB",
+                   help="a per-user quota df cannot see because it reports the whole volume, e.g. '$HOME=25'; "
+                        "usage is measured with du (repeatable)")
+    p.add_argument("--note", action="append", metavar="TEXT",
+                   help="a standing note repeated in clusters(), e.g. '/project/community is wiped every two "
+                        "weeks' (repeatable)")
+
+
+def _add_proxy_args(p: argparse.ArgumentParser) -> None:
+    """Hosts with no public SSH: an OpenSSH-style proxy command, or the gcloud IAP tunnel composed for you."""
+    p.add_argument("--proxy-command", metavar="CMD",
+                   help="reach the host through a stdin/stdout proxy (OpenSSH ProxyCommand; %%h and %%p expand "
+                        "to the host and port)")
+    p.add_argument("--iap-tunnel", action="store_true",
+                   help="the host is a Google Cloud VM behind Identity-Aware Proxy: compose the gcloud tunnel "
+                        "(needs --gcloud-project and --gcloud-zone; uses ~/.ssh/google_compute_engine)")
+    p.add_argument("--gcloud-project", help="with --iap-tunnel: the VM's project (e.g. cmu-gpu-cloud)")
+    p.add_argument("--gcloud-zone", help="with --iap-tunnel: the VM's zone (e.g. us-central1-c)")
+    p.add_argument("--gcloud", metavar="PATH", help="with --iap-tunnel: the gcloud launcher when not on PATH")
 
 
 def _cmd_host_add(a):
@@ -81,6 +191,8 @@ def _cmd_cluster_list(a):
         else:
             cred = p.auth
         extra = f"  data_host={p.data_host}" if p.data_host else ""
+        if p.proxy_command:
+            extra += f"  proxy={Path(p.proxy_command[0]).name}"
         if p.scheduler == "none":
             extra += "  scheduler=none"
             if p.gpus_exclude:
@@ -242,6 +354,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="'none' for a plain SSH machine with no queue (same as 'slurm-mcp host add')")
     add.add_argument("--gpus-exclude", type=_int_list, default=None, metavar="0,3",
                      help="scheduler=none: device indices slurm-mcp never picks (e.g. a display GPU)")
+    _add_proxy_args(add)
+    _add_storage_args(add)
     add.add_argument("--max-gpus", type=int, default=None,
                      help="scheduler=none: never hold more than this many of the machine's GPUs at once")
     add.add_argument("--force", action="store_true")
@@ -264,6 +378,8 @@ def build_parser() -> argparse.ArgumentParser:
     hadd.add_argument("--remote-root", help="where work goes on the machine (default $HOME)")
     hadd.add_argument("--gpus-exclude", type=_int_list, default=None, metavar="0,3",
                       help="device indices slurm-mcp never picks (e.g. the one driving a display)")
+    _add_proxy_args(hadd)
+    _add_storage_args(hadd)
     hadd.add_argument("--max-gpus", type=int, default=None,
                       help="never hold more than this many of the machine's GPUs at once")
     hadd.add_argument("--force", action="store_true")

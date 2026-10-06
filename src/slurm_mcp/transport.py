@@ -10,14 +10,20 @@ One persistent connection per (cluster, role), multiplexed for exec channels and
   - keepalives, reconnect with backoff, a single retry for idempotent commands, an ``auth_failed`` latch
   - ``asyncio.Semaphore(profile.ssh_max_exec)`` around exec channel opens (SFTP holds its slot outside it)
   - ``tcp_probe`` / ``banner_probe`` helpers used by discovery and the VPN hint
+  - ``ProxyTunnel``: hosts with no public SSH (``profile.proxy_command``, an OpenSSH ``ProxyCommand`` such as
+    the gcloud IAP tunnel in front of CMU Orchard) are reached through a child process whose stdin/stdout
+    carry the SSH stream; its stderr is kept out of the stream and used for diagnostics instead
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import re
 import shlex
+import subprocess
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Any, Callable, Sequence
@@ -280,6 +286,9 @@ class HpcClient(asyncssh.SSHClient):
         self.refused: str | None = None
 
     def validate_host_public_key(self, host: str, addr: str, port: int, key: asyncssh.SSHKey) -> bool:
+        # Behind a proxy there is no TCP peer, so asyncssh passes ''. One pseudo address keeps the per-pool
+        # rule meaningful: a different key of the same type for the same alias is still "changed".
+        addr = addr or PROXY_ADDR
         decision = self.store.decide(self.alias, self.port, addr, key)
         if decision.verdict == "known":
             return True
@@ -296,6 +305,165 @@ class HpcClient(asyncssh.SSHClient):
         self.accepted.append(notice)
         log.warning("%s", notice)
         return True
+
+
+# --- proxy tunnel (OpenSSH ProxyCommand) ------------------------------------------------------------
+
+PROXY_ADDR = "proxy"   # pseudo peer address in the host-key side file: a proxied connection has no TCP peer
+_PROXY_TOKENS = re.compile(r"%([hp%])")
+# Fragments of a proxy's stderr that blame the user's credentials rather than the network. gcloud prints
+# "Reauthentication required" / "... run `gcloud auth login`" when its Google session has expired.
+_PROXY_AUTH_MARKS = ("reauthentication", "auth login", "invalid_grant", "credential", "not logged in",
+                     "unauthenticated", "login required", "permission denied")
+
+
+def expand_proxy_command(command: Sequence[str], host: str, port: int) -> list[str]:
+    """OpenSSH ``ProxyCommand`` tokens in every argument: ``%h`` -> host, ``%p`` -> port, ``%%`` -> ``%``."""
+    table = {"h": host, "p": str(port), "%": "%"}
+    return [_PROXY_TOKENS.sub(lambda m: table[m.group(1)], str(arg)) for arg in command]
+
+
+class ProxyTunnel:
+    """asyncssh ``tunnel=`` object: the SSH byte stream runs over a child process's stdin and stdout.
+
+    This is what OpenSSH's ``ProxyCommand`` does. asyncssh has ``proxy_command=`` for the same purpose, but
+    its tunnel forwards the child's **stderr** into the SSH stream as well (``pipe_data_received`` ignores the
+    fd), so a single warning line from ``gcloud`` after the handshake corrupts the session, which then hangs
+    until the keepalives give up, about two minutes (verified 2026-10-06 against drc with a chatty relay). Here
+    only stdout reaches the connection; stderr lines are logged and the last few kept in ``stderr_tail`` so a
+    failed connect can say *why*: "Reauthentication required", "command not found", a dead tunnel.
+
+    One instance per connection attempt. ``create_connection`` spawns the process and hands the SSH connection
+    this object as its transport (``write``/``close``/``abort``/``get_extra_info``); ``close`` kills the child.
+    """
+
+    def __init__(self, command: Sequence[str], *, cluster: str = "", keep_lines: int = 12) -> None:
+        if not command:
+            raise ValueError("proxy command must not be empty")
+        self.command = [str(a) for a in command]
+        self.cluster = cluster
+        self.stderr_tail: deque[str] = deque(maxlen=keep_lines)
+        self.returncode: int | None = None
+        self._transport: asyncio.SubprocessTransport | None = None
+        self._stdin: asyncio.WriteTransport | None = None
+        self._session: Any = None
+        self._exited: asyncio.Event | None = None
+        self._lost = False
+        self._pending = b""
+
+    # -- asyncssh's tunnel contract ---------------------------------------------------------------------
+    async def create_connection(self, session_factory: Callable[[], Any], remote_host: str, remote_port: int
+                                ) -> tuple["ProxyTunnel", Any]:
+        """Spawn the proxy; the connection object sees this tunnel as its transport once the child runs."""
+        loop = asyncio.get_running_loop()
+        self._exited = asyncio.Event()
+        self._session = session_factory()
+        try:
+            await loop.subprocess_exec(lambda: _ProxyProtocol(self), *self.command,
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except FileNotFoundError as e:
+            self._exited.set()
+            raise Unreachable(self.cluster, f"proxy command not found: {self.command[0]}",
+                              hint="install it or fix proxy_command in the profile") from e
+        return self, self._session
+
+    def write(self, data: bytes) -> None:
+        if self._stdin is not None and not self._stdin.is_closing():
+            self._stdin.write(data)
+
+    def get_extra_info(self, name: str, default: Any = None) -> Any:
+        return default                     # no socket, no peer address: asyncssh copes with None for all of them
+
+    def close(self) -> None:
+        if self._transport is not None and not self._transport.is_closing():
+            self._transport.close()        # closes the pipes and kills the child if it is still running
+
+    def abort(self) -> None:
+        self.close()
+
+    async def wait_closed(self) -> None:
+        if self._exited is not None:
+            await self._exited.wait()
+
+    # -- subprocess protocol callbacks ------------------------------------------------------------------
+    def _started(self, transport: asyncio.SubprocessTransport) -> None:
+        self._transport = transport
+        self._stdin = transport.get_pipe_transport(0)
+        self._session.connection_made(self)
+
+    def _stdout(self, data: bytes) -> None:
+        self._session.data_received(data)
+
+    def _stderr(self, data: bytes) -> None:
+        self._pending += data
+        *lines, self._pending = self._pending.split(b"\n")
+        for raw in lines:
+            self._note(raw)
+
+    def _note(self, raw: bytes) -> None:
+        line = raw.decode("utf-8", "replace").rstrip("\r")
+        if line.strip():
+            self.stderr_tail.append(line)
+            log.info("%s proxy: %s", self.cluster or self.command[0], line)
+
+    def _lost_stdout(self, exc: Exception | None) -> None:
+        if not self._lost:
+            self._lost = True
+            self._session.connection_lost(exc)
+
+    def _exited_cb(self) -> None:
+        if self._pending:
+            self._note(self._pending)
+            self._pending = b""
+        if self._transport is not None:
+            self.returncode = self._transport.get_returncode()
+        self._lost_stdout(None)
+        if self._exited is not None:
+            self._exited.set()
+
+    # -- diagnostics ------------------------------------------------------------------------------------
+    @property
+    def exited(self) -> bool:
+        return self._exited is not None and self._exited.is_set()
+
+    def last_words(self) -> str:
+        return " | ".join(self.stderr_tail)
+
+    def auth_problem(self) -> bool:
+        """True when the child exited non-zero and its stderr blames credentials: never worth a retry."""
+        if self.returncode in (None, 0):
+            return False
+        text = self.last_words().lower()
+        return any(mark in text for mark in _PROXY_AUTH_MARKS)
+
+    def hint(self) -> str:
+        if "gcloud" in " ".join(self.command).lower():
+            return ("run 'gcloud auth login' in your own terminal (the Google Cloud session has expired or was "
+                    "never created), then clusters(refresh=True)")
+        return "re-authenticate with the proxy's own tool, then clusters(refresh=True)"
+
+
+class _ProxyProtocol(asyncio.SubprocessProtocol):
+    """Routes the child's pipes: stdout -> the SSH connection, stderr -> the tunnel's log tail."""
+
+    def __init__(self, tunnel: ProxyTunnel) -> None:
+        self.tunnel = tunnel
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.tunnel._started(transport)  # type: ignore[arg-type]
+
+    def pipe_data_received(self, fd: int, data: bytes) -> None:
+        if fd == 1:
+            self.tunnel._stdout(data)
+        elif fd == 2:
+            self.tunnel._stderr(data)
+
+    def pipe_connection_lost(self, fd: int, exc: Exception | None) -> None:
+        if fd == 1:
+            self.tunnel._lost_stdout(exc)
+
+    def process_exited(self) -> None:
+        self.tunnel._exited_cb()
 
 
 # --- probes ------------------------------------------------------------------------------------------
@@ -396,8 +564,22 @@ class SSHTransport:
         self._sftp: asyncssh.SFTPClient | None = None
         self._sftp_conn: asyncssh.SSHClientConnection | None = None
         self._client: HpcClient | None = None
+        self._tunnel: ProxyTunnel | None = None      # the last proxy child (profile.proxy_command), for diagnostics
         self._sem = asyncio.Semaphore(self.max_sessions)
         self._lock = asyncio.Lock()
+
+    @property
+    def proxied(self) -> bool:
+        """True when the host is reached through ``profile.proxy_command`` rather than a TCP connection."""
+        return bool(self.profile.proxy_command)
+
+    def proxy_hint(self) -> str | None:
+        """What the proxy last said on stderr (for ``cluster_unreachable``), or None when it said nothing."""
+        t = self._tunnel
+        if t is None or not t.stderr_tail:
+            return None
+        rc = f" exited {t.returncode}" if t.returncode not in (None, 0) else ""
+        return f"{PurePath(t.command[0]).name}{rc}: {t.last_words()[-300:]}"
 
     # ---- auth -------------------------------------------------------------------------------------
     def reset_auth(self) -> None:
@@ -441,6 +623,9 @@ class SSHTransport:
             opts.update(client_keys=[p.key_path], agent_path=None, preferred_auth="publickey")
         elif p.auth == "agent":
             opts.update(preferred_auth="publickey")
+        if p.proxy_command:
+            self._tunnel = ProxyTunnel(expand_proxy_command(p.proxy_command, self.host, self.port), cluster=p.name)
+            opts["tunnel"] = self._tunnel
         return opts
 
     async def connect(self) -> asyncssh.SSHClientConnection:
@@ -454,7 +639,12 @@ class SSHTransport:
             self._conn = None
             opts = self._connect_options()
             try:
-                conn = await asyncssh.connect(**opts)
+                try:
+                    conn = await asyncssh.connect(**opts)
+                except BaseException:
+                    if self._tunnel is not None:
+                        self._tunnel.close()   # a half-started proxy child must not outlive the failed attempt
+                    raise
             except AuthFailed as e:
                 self.auth_failed, self.auth_error = True, e.message
                 raise
@@ -478,11 +668,13 @@ class SSHTransport:
         """``connect`` with exponential backoff on transport errors; E_UNREACHABLE after ``retries`` failures.
 
         With ``profile.requires_vpn_hint`` set, a ``tcp_probe`` runs first and a closed port fails fast.
+        Through a proxy there is nothing to probe: the proxy's own stderr explains the failure instead, and a
+        child that exited blaming credentials (gcloud: "Reauthentication required") is not retried at all.
         """
         if self._conn is not None and not self._conn.is_closed():
             return self._conn
         hint = self.profile.requires_vpn_hint
-        if hint and not await tcp_probe(self.host, self.port):
+        if hint and not self.proxied and not await tcp_probe(self.host, self.port):
             raise Unreachable(self.profile.name, f"{self.host}:{self.port} does not answer on TCP", hint)
         delay = self.retry_backoff_s
         last: Exception | None = None
@@ -493,15 +685,38 @@ class SSHTransport:
                 raise  # auth / host-key / unreachable: never retried here
             except (OSError, asyncssh.Error, asyncio.TimeoutError) as e:
                 last = e
+                if self.proxied:
+                    await self._settle_tunnel()
+                    t = self._tunnel
+                    if t is not None and t.auth_problem():
+                        raise Unreachable(self.profile.name, f"{PurePath(t.command[0]).name} could not open a "
+                                          f"tunnel to {self.host}: {t.last_words()}", t.hint()) from e
                 if attempt == retries:
                     break
                 log.warning("connect to %s:%d failed (%s); retry in %.0fs", self.host, self.port, e, delay)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, self.retry_backoff_max_s)
+        if self.proxied:
+            t = self._tunnel
+            via = PurePath(t.command[0]).name if t else "the proxy"
+            rc = f" (exit {t.returncode})" if t and t.returncode not in (None, 0) else ""
+            said = f"; the proxy said: {t.last_words()}" if t and t.stderr_tail else ""
+            raise Unreachable(self.profile.name,
+                              f"could not connect to {self.host}:{self.port} through {via}{rc}: {last}{said}",
+                              "check the proxy command, its login and the network") from last
         reachable = await tcp_probe(self.host, self.port)
         raise Unreachable(self.profile.name,
                           f"could not connect to {self.host}:{self.port} "
                           f"({'TCP open, SSH failed' if reachable else 'TCP closed'}): {last}", hint) from last
+
+    async def _settle_tunnel(self, timeout: float = 2.0) -> None:
+        """Give a failed proxy child a moment to exit and flush stderr, so the diagnosis can quote it."""
+        if self._tunnel is None:
+            return
+        try:
+            await asyncio.wait_for(self._tunnel.wait_closed(), timeout)
+        except asyncio.TimeoutError:
+            pass
 
     async def close(self) -> None:
         if self._sftp is not None:
@@ -517,6 +732,8 @@ class SSHTransport:
                 await asyncio.wait_for(conn.wait_closed(), 5)
             except Exception:
                 pass
+        if self._tunnel is not None:
+            self._tunnel.close()
 
     async def _reconnect(self, reason: str) -> None:
         log.warning("connection to %s dropped (%s); reconnecting", self.host, reason)
@@ -658,4 +875,4 @@ def _as_text(data: Any) -> str:
 __all__ = ["CommandResult", "RemoteCommandError", "HostKeyChanged", "AuthFailed", "Unreachable", "CommandTimeout",
            "ConnectionDropped", "HostKeyStore", "HostKeyDecision", "HpcClient", "forget_host_keys",
            "known_hosts_prefix", "parse_known_hosts_line", "format_known_hosts_line", "tcp_probe", "banner_probe",
-           "SSHTransport", "DEFAULT_CMD_TIMEOUT_S"]
+           "ProxyTunnel", "expand_proxy_command", "PROXY_ADDR", "SSHTransport", "DEFAULT_CMD_TIMEOUT_S"]

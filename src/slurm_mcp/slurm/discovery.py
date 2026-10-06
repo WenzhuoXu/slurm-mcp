@@ -45,10 +45,33 @@ def caps_fresh(caps: Mapping[str, Any] | None, ttl_s: float = CAPS_TTL_S) -> boo
 
 # --- pure derivations (section 6.1 bullets "Effective limits", "QOS selection", "Charge") ----------------
 
+def assoc_for(caps: Mapping[str, Any], partition: str | None) -> dict[str, Any]:
+    """The association that governs ``partition``.
+
+    Most clusters give a user one partition-less association per account (``caps.assoc``). Orchard gives one
+    **per partition** (``ccm/advanced`` with ``adv_4gpu_qos``, ``ccm/preempt`` with ``preempt_qos``), so the row
+    naming the partition wins, then a partition-less row of the default account, then ``caps.assoc``. Through
+    the primary row alone every other partition looked inaccessible and got no QOS.
+    """
+    rows = [r for r in (caps.get("assocs") or []) if isinstance(r, Mapping)]
+    account = caps.get("default_account")
+    if partition:
+        named = [r for r in rows if r.get("partition") == partition]
+        for r in named:
+            if not account or r.get("account") == account:
+                return dict(r)
+        if named:
+            return dict(named[0])
+    for r in rows:
+        if r.get("partition") is None and (not account or r.get("account") == account):
+            return dict(r)
+    return dict(caps.get("assoc") or {})
+
+
 def partition_accessible(part: Mapping[str, Any], caps: Mapping[str, Any]) -> bool:
     """AllowGroups contains the user's group or ALL; AllowAccounts contains the default account or ALL; the assoc
-    partition filter (when set) names it (section 8 candidates). An unknown group (``id -gn`` unavailable, or a
-    bare gid) cannot be checked and is not held against the partition."""
+    that governs the partition (:func:`assoc_for`) does not name another one (section 8 candidates). An unknown
+    group (``id -gn`` unavailable, or a bare gid) cannot be checked and is not held against the partition."""
     groups = [g for g in part.get("allow_groups") or [] if g]
     # Every group the user belongs to (``id -Gn``), not just the primary one: AllowGroups is normally a
     # supplementary group, so matching the primary alone hid the partitions the user can actually use.
@@ -61,7 +84,7 @@ def partition_accessible(part: Mapping[str, Any], caps: Mapping[str, Any]) -> bo
     account = caps.get("default_account")
     if accounts and not any(a.upper() == "ALL" for a in accounts) and account and account not in accounts:
         return False
-    assoc = caps.get("assoc") or {}
+    assoc = assoc_for(caps, part.get("name"))
     if assoc.get("partition") and assoc["partition"] != part.get("name"):
         return False
     return True
@@ -76,7 +99,7 @@ def effective_limits(caps: Mapping[str, Any], partition: str, qos: str | None = 
     qos_table = caps.get("qos") or {}
     part_qos = qos_table.get(part.get("qos") or "") or {}
     job_qos = qos_table.get(qos or "") or {}
-    assoc = caps.get("assoc") or {}
+    assoc = assoc_for(caps, partition)
     walls = [w for w in (part.get("max_time_s"), part_qos.get("max_wall_s"), job_qos.get("max_wall_s"),
                          assoc.get("max_wall_s")) if w is not None]
     max_tres: dict[str, float] = {}
@@ -110,7 +133,7 @@ def qos_for_partition(caps: Mapping[str, Any], profile: ClusterProfile | Any, pa
     if mapped:
         return [mapped]
     part = (caps.get("partitions") or {}).get(partition) or {"name": partition}
-    cands = list(choose_qos(SimpleNamespace(qos=None), profile, part, caps.get("assoc")))
+    cands = list(choose_qos(SimpleNamespace(qos=None), profile, part, assoc_for(caps, partition)))
     cached = (caps.get("qos_for_partition") or {}).get(partition)
     if cached and cached in cands:
         cands.remove(cached)
@@ -333,6 +356,6 @@ def matches_any(key: str, globs: list[str]) -> bool:
     return any(fnmatch.fnmatchcase(key, g) for g in globs)
 
 
-__all__ = ["CAPS_TTL_S", "caps_key", "caps_age_s", "caps_fresh", "partition_accessible", "effective_limits",
+__all__ = ["CAPS_TTL_S", "caps_key", "caps_age_s", "caps_fresh", "assoc_for", "partition_accessible", "effective_limits",
            "qos_for_partition", "charge_for", "enrich_caps", "bootstrap", "save_caps", "ensure_helpers",
            "transfer_capabilities", "backfill_target_key", "backfill_wait_history", "target_enabled", "matches_any"]

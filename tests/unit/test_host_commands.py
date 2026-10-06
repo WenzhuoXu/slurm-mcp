@@ -60,6 +60,17 @@ def test_discovery_df_covers_home_remote_root_control_root_and_quota_paths():
         assert path in df
 
 
+def test_discovery_du_section_for_quota_limits_on_a_machine():
+    assert "::DU" not in C.discovery(PROFILE)
+    limited = ClusterProfile(name="drc", host="drc.example.edu", user="me", scheduler="none",
+                             remote_root="/home/me/work", quota_limits={"$HOME": 25})
+    text = C.discovery(limited)
+    du = next(l for l in text.splitlines() if l.startswith("echo '::DU'"))
+    assert '"$HOME"' in du and "du -skx" in du and "timeout 60" in du
+    sections = sections_of(text)
+    assert sections.index("DU") == sections.index("DF") + 1
+
+
 def test_discovery_quotes_paths_with_spaces_and_keeps_home_expandable():
     profile = ClusterProfile(name="x", host="h", user="u", scheduler="none",
                              remote_root="/home/me/my work", control_root="$HOME/.slurm-mcp")

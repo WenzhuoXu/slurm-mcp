@@ -170,6 +170,10 @@ def candidates(spec: JobSpec, caps_by_cluster: Mapping[str, Mapping[str, Any] | 
                 for gtype in types:
                     per_partition.setdefault(name, []).append(
                         Target(cluster=cluster, partitions=[name], gres_type=gtype, qos=qos, account=account))
+                if not types and part.get("has_gpu") and not spec.resources.gpu_types:
+                    # Orchard advertises ``gpu:8`` with no type: one untyped target, rendered ``--gres=gpu:N``.
+                    per_partition.setdefault(name, []).append(
+                        Target(cluster=cluster, partitions=[name], gres_type=None, qos=qos, account=account))
             elif not part.get("has_gpu") or spec.partition:
                 # A job that asks for no GPUs is not a candidate for a GPU partition unless the user named
                 # that partition: GPUs are the scarce resource on both clusters and the GPU rate is what gets
@@ -275,17 +279,25 @@ def feasibility(target: Target, spec: JobSpec, caps: Mapping[str, Any] | None, s
         if r.gpus > 0:
             types = part.get("gres_types") or {}
             gres_nodes = part.get("gres_nodes") or {}
+            # Untyped ``gpu:N`` nodes sit under key None in memory and "null" after a JSON round trip (Orchard).
+            untyped_nodes = gres_nodes.get(None) or gres_nodes.get("null") or {}
             if target.gres_type is None:
-                return False, "untyped GPU request (candidates are always typed)"
-            if (types or gres_nodes) and target.gres_type not in types and target.gres_type not in gres_nodes:
-                return False, f"no {target.gres_type} GPUs in {pname}"
-            if not part.get("has_gpu", bool(types)):
-                return False, f"partition {pname} has no GPUs"
-            per_node = (gres_nodes.get(target.gres_type) or {}).get("per_node")
+                if types:
+                    return False, f"untyped GPU request but {pname} types its GPUs ({', '.join(sorted(types))})"
+                if not (untyped_nodes or part.get("has_gpu")):
+                    return False, f"partition {pname} has no GPUs"
+                per_node = untyped_nodes.get("per_node")
+            else:
+                if (types or gres_nodes) and target.gres_type not in types and target.gres_type not in gres_nodes:
+                    return False, f"no {target.gres_type} GPUs in {pname}"
+                if not part.get("has_gpu", bool(types)):
+                    return False, f"partition {pname} has no GPUs"
+                per_node = (gres_nodes.get(target.gres_type) or {}).get("per_node")
             if per_node and r.gpus > per_node:
-                return False, f"gpus {r.gpus} per node > {per_node} {target.gres_type} per node in {pname}"
+                return False, f"gpus {r.gpus} per node > {per_node} {target.gres_type or 'GPUs'} per node in {pname}"
             total = r.gpus * r.nodes
-            cap = tres.get(f"gres/gpu:{target.gres_type}", tres.get("gres/gpu"))
+            cap = tres.get("gres/gpu") if target.gres_type is None else \
+                tres.get(f"gres/gpu:{target.gres_type}", tres.get("gres/gpu"))
             if cap is not None and total > cap:
                 return False, f"gpus x nodes {total} > per-job limit {int(cap)} on {pname}"
         elif tres.get("cpu") is not None and r.cpus and r.cpus * (r.tasks or 1) * r.nodes > tres["cpu"]:
@@ -377,7 +389,8 @@ def queue_depth(snapshot: Mapping[str, Any] | None, caps: Mapping[str, Any] | No
         pending = ((snapshot.get("partitions") or {}).get(pname) or {}).get("pending") or {}
         if gpus > 0:
             typed += int(pending.get(target.gres_type, 0))
-            untyped += int(pending.get(None, 0))
+            if target.gres_type is not None:        # an untyped target already counted the untyped rows
+                untyped += int(pending.get(None, 0))
         else:
             typed += int(pending.get("cpu", 0))
             untyped += int(pending.get(None, 0))

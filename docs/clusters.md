@@ -1,4 +1,4 @@
-# Host survey (clusters 2026-09-01, the DRC lab machine 2026-09-12)
+# Host survey (clusters 2026-09-01, the DRC lab machine 2026-09-12, Orchard 2026-10-06)
 
 Empirical facts gathered through the slurm-mcp transport. Both clusters: SLURM 22.05.11, RHEL 8, OpenSSH 8.0,
 `select/cons_tres` with `CR_CPU_MEMORY`, `AccountingStorageEnforce=associations,limits,qos,safe`,
@@ -185,3 +185,66 @@ Things worth knowing before running work there:
 - **`time` is enforced by us, not by a scheduler**: `run.sh` signals the wrapper at the limit (§14.4), so a job
   that runs over is reported `TIMEOUT` exactly as on a cluster — but nothing stops a process slurm-mcp did not
   start, and nothing requeues anything.
+
+## CMU Orchard (`orchard-login-001`, user wxu2) — behind Google Cloud IAP
+
+A Google Cluster Toolkit deployment: 37 H100 nodes in project `cmu-gpu-cloud`, zone `us-central1-c`. The login
+node has no public SSH (its public IP answers nothing on port 22); every connection runs through
+`gcloud compute start-iap-tunnel orchard-login-001 22 --listen-on-stdin` as an SSH ProxyCommand, with OS Login
+(POSIX username = Andrew ID) and the key `gcloud compute ssh` generates. Profile: `cluster add orchard
+--iap-tunnel --gcloud-project cmu-gpu-cloud --gcloud-zone us-central1-c --account ccm`.
+
+Surveyed **2026-10-06 through slurm-mcp itself**: connection through the tunnel (1.9–3.6 s to a prompt),
+discovery, `cluster_status`, `plan_job`, `remote_ls`, `run_command`, SFTP; `scripts/collect_fixtures.py orchard`
+captured `tests/fixtures/orchard/`. No job ran: a 1-GPU `sbatch --test-only` was quoted a two-day wait on
+`advanced` and nine days on `preempt` (344 pending there that afternoon). It found three bugs the 22.05
+fixtures could not (below).
+
+| item | value |
+|---|---|
+| OS / SLURM | Ubuntu 24.04.4, **SLURM 26.05.2** (the other clusters are 22.05.11); `AccountingStorageEnforce=associations,limits,qos` |
+| login node | 8 CPU / 62 GB; **root disk 99 % full (1.7 GB free)** — nothing of ours may land outside `$HOME` or `/project` |
+| home | `/home/wxu2` on NFS (`10.16.0.2:/exports/homedir`, 5 TB, 73 % used) with a **25 GB hard quota per user** that `df` cannot see and `quota` does not print (hence `quota_limits={"$HOME": 25}`, measured with `du`); no SCRATCH/PROJECT env |
+| storage (per the ORCHARD wiki) | `/tmp`: 6 TB local SSD, **compute nodes only**, for running jobs. `/project/community`: 10 TB shared by the community partitions (`10.73.0.66:/nfscommunity`, 34 % used), per-user dirs `/project/community/<user>` (0700), **completely cleaned out every two weeks** (calendar on the wiki). `/project/flame`: 30 TB for FLAME members, 100 GB guaranteed per user, excess purged Mondays. A Google Cloud bucket can be paid for. |
+| profile choice | `remote_root=/project/community/wxu2` (the only place with room), `control_root=/home/wxu2/.slurm-mcp` (small, survives the purge: rc files, locks, logs), `quota_limits={"$HOME": 25}`, a `notes` line about the purge so every `clusters()` call repeats it. **Collect results before the purge; keep sources in `$HOME`.** |
+| account / groups | account `ccm`, groups `users` (100) and `community` (5003); fairshare 0.71 |
+| associations | **one per partition**: `ccm/advanced` → `adv_4gpu_qos`, `ccm/preempt` → `preempt_qos`. Nothing else, so only those two partitions are usable (`debug`, `general`, `bootstrap`, `flame` each demand a QOS this account lacks) |
+| preemption | `PreemptType=preempt/qos`, `PreemptMode=REQUEUE`, **`JobRequeue=1`** (the opposite of TRACE), `KillWait=30s`, `preempt_qos` GraceTime 120 s; every other QOS preempts `preempt_qos` |
+| nodes | 208 CPU, 1.86 TB RAM, `gpu:8` **untyped** (`--gres=gpu:N`, no type), `DefMemPerCPU=8944`; `select/cons_tres` `CR_CORE_MEMORY` |
+| scheduling | `sched/backfill`, `MinJobAge=300s`, `MaxArraySize=1001`, `MaxJobCount=10000`, `MessageTimeout=30s` → `cmd_timeout_s` 120; `PriorityWeightPartition=10000` dominates |
+| charging | no `TRESBillingWeights`, no SU figures in `sshare`: every partition reports `charge=free` |
+| tools | `jq`, `tar`, `rsync`, `seff`, `gsutil`, `flock`, `setsid`; modules: only `openmpi/v4.1.x`; `/opt/nvidia`, `/opt/apps` |
+
+Partitions (`scontrol show partition`, QOS from `sacctmgr show qos`):
+
+| partition | nodes | max time | tier | QOS (per-user caps) | usable by ccm |
+|---|---|---|---|---|---|
+| `preempt` (default) | community-[0-4] + flame-[0-31] (37, 296 GPUs) | **2 d** (default 3 h) | 1, `PreemptMode=REQUEUE` | `preempt_qos`: 32 GPUs / 4 nodes, 24 jobs, 50 submits | **yes** |
+| `advanced` | community-[0-4] (5, 40 GPUs) | 1 d | 5 | `adv_4gpu_qos`: 4 GPUs / 1 node, 6 jobs, 12 submits | **yes** |
+| `general` | community-[0-4] | 12 h | 5 | `general_qos`: 1 GPU, 1 job | no |
+| `bootstrap` | community-[0-4] | 30 min | 5 | `bootstrap_qos`: 1 GPU, 1 job | no |
+| `debug` | flame-[0-31], exclusive | 1 h | 2 | `debug_qos`: 16 GPUs / 2 nodes, 4 jobs | no |
+| `flame` | flame-[0-31], exclusive | 28 d | 5 | `flame-*_qos` by allocation | no |
+
+What it taught slurm-mcp:
+
+- **Transport.** asyncssh's `proxy_command=` merges the child's stderr into the SSH stream; a `gcloud` warning
+  after the handshake corrupts the session and it sits until the keepalives give up (two minutes, measured with
+  a chatty relay against drc). `transport.ProxyTunnel` feeds only stdout to the connection and keeps stderr for
+  diagnostics, so an expired Google session is reported as *run `gcloud auth login`* instead of "unreachable".
+  There is no TCP to probe, so `requires_vpn_hint` is refused next to `proxy_command`, and the host-key side
+  file records the pseudo address `proxy`.
+- **Associations are per partition here.** Discovery used to read one "primary" association and judged every
+  partition by it, which left the default partition inaccessible and without a QOS. `discovery.assoc_for`
+  now picks the row naming the partition (then the account's partition-less row, then the primary).
+- **GPUs are untyped.** `gpu:8` with no type gave the placer nothing to enumerate (it built one candidate per
+  gres *type*) and its feasibility check refused untyped GPU targets outright, so `plan_job` returned no
+  options at all. A GPU partition without types now yields one untyped target, rendered `--gres=gpu:N`, with
+  the per-node count and the per-job cap checked against the untyped figures.
+- **26.05 changed the `--test-only` line**: `sbatch: Job N to start at 2026-10-15T11:02:19 a using 2 ...` has a
+  stray token after the timestamp. The 22.05 regex rejected it and `plan_job` silently fell back to queue
+  depth; the parser now absorbs it (`tests/fixtures/orchard/sbatch_test_only_ok.err`).
+- `JobRequeue=1` means a preempted `preempt` job is requeued without `--requeue`; `wrap.sh`'s restart counting
+  applies as on TRACE, with a 120 s grace instead of 300 s.
+- The queue is deep and `preempt` is the only big pool: `plan_job` will rank `advanced` (5 nodes, 4 GPUs per
+  user) for anything that fits a day, and `preempt` for longer runs that can survive a requeue.

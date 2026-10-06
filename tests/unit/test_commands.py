@@ -120,6 +120,23 @@ def _discovery_expected(remote_root: str, control_root_q: str, quota_q: str, bal
     return "\n".join(lines)
 
 
+def test_discovery_du_section_only_with_quota_limits():
+    """``quota_limits`` adds the limited paths to ``::DF`` and a ``::DU`` section (section 6.1); without them the
+    probe is byte-for-byte the golden one above."""
+    assert "::DU" not in c.discovery(TRACE_LIKE)
+    limited = {**TRACE_LIKE, "quota_limits": {"$HOME": 25, "~/scratch": 10, "/trace/home/wxu2": 25}}
+    text = c.discovery(limited)
+    df = next(l for l in text.splitlines() if l.startswith("echo '::DF'"))
+    assert df.count('"$HOME"') == 1 and '"$HOME/scratch"' in df and "/trace/home/wxu2" in df
+    du = next(l for l in text.splitlines() if l.startswith("echo '::DU'"))
+    assert du == ("echo '::DU'; for p in \"$HOME\" \"$HOME/scratch\" /trace/home/wxu2; do [ -n \"$p\" ] && [ -d \"$p\" ] && "
+                  "{ if command -v timeout >/dev/null 2>&1; then timeout 60 du -skx \"$p\"; else du -skx \"$p\"; fi; } "
+                  "2>/dev/null | tail -1; done")
+    lines = text.splitlines()
+    assert lines.index(du) == lines.index(df) + 1 and lines[-1] == "echo '::END'"
+    assert c.home_token("~") == "$HOME" and c.home_token("~/x") == "$HOME/x" and c.home_token("/~/x") == "/~/x"
+
+
 def test_discovery_golden_trace_like():
     expected = _discovery_expected("/trace/group/biosimmlab/wxu2", "/trace/group/biosimmlab/wxu2/.slurm-mcp",
                                    "/trace/group/biosimmlab", None)

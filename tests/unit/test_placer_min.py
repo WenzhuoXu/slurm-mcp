@@ -15,7 +15,7 @@ from slurm_mcp.slurm.parse import parse_sections
 def caps_for(cluster, **kw):
     profile = profile_for(cluster, **kw)
     caps = enrich_caps(parse_discovery(parse_sections(framed_discovery(cluster)), profile, cluster=cluster), profile)
-    caps["group"] = {"trace": "biosimmlab", "bridges2": "mch250030p"}[cluster]
+    caps["group"] = {"trace": "biosimmlab", "bridges2": "mch250030p", "orchard": "community"}[cluster]
     if cluster == "trace":
         caps["assoc"]["default_qos"] = "normal"      # as the live cluster reports (the capture lacks DefaultQOS)
     for part in caps["partitions"].values():
@@ -170,6 +170,38 @@ def test_self_preemption_rule(world):
     # the lower-tier partition itself is never "self-preempting"
     assert placer.feasibility(Target.parse("trace:batch:a40"), spec(), tc, snap, my_running={"biosimmlab": 1})[0]
     assert placer.expand_hostlist("trace[01-03],x[7,9-10],solo") == {"trace01", "trace02", "trace03", "x7", "x9", "x10", "solo"}
+
+
+def test_untyped_gpu_partitions_orchard():
+    """Orchard (SLURM 26.05 fixtures) advertises ``gpu:8`` with no type. A GPU job gets one untyped target per
+    usable partition (rendered ``--gres=gpu:N``), feasibility still checks the per-node count and the wall, and
+    the pending rows, all untyped there, are counted once rather than as typed *and* untyped. Before this the
+    placer refused every target ("candidates are always typed") and plan_job returned nothing (2026-10-06)."""
+    oc, op = caps_for("orchard")
+    caps, profiles = {"orchard": oc}, {"orchard": op}
+    keys = sorted(t.key for t in placer.candidates(spec(cluster="orchard"), caps, profiles))
+    assert keys == ["orchard:advanced@adv_4gpu_qos", "orchard:preempt@preempt_qos"]
+    typed = spec(cluster="orchard", resources={"time": "1:00:00", "gpus": 1, "gpu_types": ["h100"]})
+    assert placer.candidates(typed, caps, profiles) == []                 # a type was asked for; there is none
+    assert placer.candidates(spec(cluster="orchard", resources={"time": "1:00:00"}), caps, profiles) == []
+    pre = Target.parse("orchard:preempt@preempt_qos")
+    ok, why = placer.feasibility(pre, spec(cluster="orchard"), oc)
+    assert ok and why == ""
+    ok, why = placer.feasibility(pre, spec(cluster="orchard", resources={"time": "1:00:00", "gpus": 9}), oc)
+    assert not ok and "per node" in why
+    ok, why = placer.feasibility(pre, spec(cluster="orchard", resources={"time": "3-00:00:00", "gpus": 1}), oc)
+    assert not ok and "exceeds max wall 2-00:00:00" in why
+    ok, why = placer.feasibility(Target.parse("orchard:flame"), spec(cluster="orchard"), oc)
+    assert not ok and "not allowed" in why
+    ok, why = placer.feasibility(Target.parse("trace:batch"), spec(), caps_for("trace")[0])
+    assert not ok and "types its GPUs" in why                            # untyped request where types exist
+    snap = snapshot(oc, [{"count": 344, "partition": "preempt", "tres_per_node": "gres:gpu:1", "tres_per_job": "N/A"},
+                         {"count": 10, "partition": "advanced", "tres_per_node": "gres:gpu:1", "tres_per_job": "N/A"}],
+                    [{"partition": "preempt", "state": "mix", "gres": {"type": None, "count": 8}}])
+    assert placer.queue_depth(snap, oc, pre, spec(cluster="orchard")) == (344, 0)
+    options = placer.rank(spec(cluster="orchard"), caps, {"orchard": snap}, profiles, PlacementPolicy())
+    assert [o.target for o in options if o.feasible] == ["orchard:advanced@adv_4gpu_qos", "orchard:preempt@preempt_qos"]
+    assert options[0].queue_ahead == 10 and options[0].queue_ahead_untyped == 0 and options[0].charge == "free"
 
 
 def test_queue_depth_and_rank_order(world):

@@ -76,6 +76,16 @@ class ClusterProfile:
     scheduler: str = "slurm"          # slurm | none ("none" = a plain machine: no queue, GPUs held by etiquette)
     gpus_exclude: list[int] = field(default_factory=list)   # device indices slurm-mcp never picks (e.g. a display GPU)
     max_gpus: int | None = None       # etiquette cap: never hold more than this many of the machine's GPUs at once
+    # --- hosts with no public SSH (transport.ProxyTunnel) ---
+    # An OpenSSH ``ProxyCommand``: a program whose stdin/stdout carry the SSH byte stream to ``host``; ``%h``/``%p``
+    # expand to the host and port. CMU Orchard: ``gcloud compute start-iap-tunnel %h %p --listen-on-stdin ...``.
+    proxy_command: list[str] | None = None
+    # --- storage limits the filesystem does not report (design section 6.1 ::DU) ---
+    # {path: GB} per-user hard quotas that ``df`` cannot see because it reports the whole volume: every home on
+    # Orchard and TRACE is 25 GB inside a multi-terabyte share. ``$HOME``/``~`` expand; usage comes from ``du``.
+    quota_limits: dict[str, float] = field(default_factory=dict)
+    # Operator notes repeated in ``clusters()`` warnings, e.g. "/project/community is wiped every two weeks".
+    notes: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # Fill missing poll keys so callers can index without checks.
@@ -85,8 +95,20 @@ class ClusterProfile:
         self.partition_groups = [list(g) for g in (self.partition_groups or [])]
         self.su_rates = {str(k): float(v) for k, v in (self.su_rates or {}).items()}
         self.gpus_exclude = sorted({int(i) for i in (self.gpus_exclude or [])})
+        self.proxy_command = [str(a) for a in self.proxy_command] if self.proxy_command else None
+        self.quota_limits = {str(k): float(v) for k, v in (self.quota_limits or {}).items()}
+        self.notes = [str(n).strip() for n in (self.notes or []) if str(n).strip()]
 
     def validate(self) -> None:
+        for path, gb in self.quota_limits.items():
+            if not path.strip() or gb <= 0:
+                raise ValueError(f"quota_limits[{path!r}] must be a positive number of GB, got {gb!r}")
+        if self.proxy_command is not None:
+            if not all(a.strip() for a in self.proxy_command):
+                raise ValueError("proxy_command must be a list of non-empty strings")
+            if self.requires_vpn_hint:
+                raise ValueError("proxy_command and requires_vpn_hint are exclusive: a proxied host is reached "
+                                 "through the proxy, never probed over TCP, so the VPN check cannot apply")
         if self.scheduler not in SCHEDULERS:
             raise ValueError(f"scheduler must be one of {SCHEDULERS}, got {self.scheduler!r}")
         if self.scheduler == "none":
