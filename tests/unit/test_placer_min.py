@@ -209,3 +209,85 @@ def test_queue_depth_and_rank_order(world):
     assert o.score_h == pytest.approx(16.0 + 1.5 + 0.5)
     o = placer.rank(spec(cluster="trace"), caps, {}, profiles, PlacementPolicy())[0]
     assert o.est_wait_src == "none" and o.est_wait_h == 12.0
+
+
+B2_PD = [{"count": 5, "partition": "GPU-shared", "tres_per_node": "gres:gpu:h100-80:1", "tres_per_job": "N/A"}]
+NOW = {"trace": 1_000_000, "bridges2": 1_000_000}
+
+
+def scored_options(world):
+    """Phase-2 ranking plus the phase-3 full score, as ``plan_job`` has them before any ``--test-only`` pass."""
+    caps, profiles = world
+    snaps = {"trace": snapshot(caps["trace"], TRACE_PD, TRACE_NODES), "bridges2": snapshot(caps["bridges2"], B2_PD, [])}
+    options = placer.rank(spec(cluster=None), caps, snaps, profiles, PlacementPolicy(), max_options=20)
+    return placer.enrich_options(options, spec(cluster=None), caps, snaps, profiles, PlacementPolicy(),
+                                 now_by_cluster=NOW)
+
+
+def test_apply_estimate_rescores_and_rewrites_why(world):
+    # A --test-only wait must move score_h and the "est wait" clause of why with it, so the re-sort that follows
+    # ranks on it. Observed 2026-10-06 on Orchard: est_wait_h=38.7 (test_only) reported next to score_h=3.5 and
+    # a why still quoting the 2.5 h depth guess, and the option ranked by that stale score.
+    options = scored_options(world)
+    best = options[0]
+    trace_opt = next(o for o in options if o.target == "trace:batch:a40@normal")
+    before, before_trace = best.score_h, trace_opt.score_h
+    assert best.est_wait_h == 0.0 and "est wait 0.0 h (depth)" in best.why and "4 SU" in best.why
+    assert trace_opt.est_wait_h == 12.0 and trace_opt.why.startswith("queue ahead 245 (242 untyped); est wait 12.0 h (depth)")
+    # upwards: test-only says 38.7 h where depth said 0; the SU part of why is kept
+    placer.apply_estimate(best, est_start_ts=NOW["bridges2"] + int(38.7 * 3600), now_ts=NOW["bridges2"])
+    assert best.est_wait_h == pytest.approx(38.7) and best.est_wait_src == "test_only"
+    assert best.est_start_ts == NOW["bridges2"] + int(38.7 * 3600)
+    assert best.score_h == pytest.approx(before + 38.7)
+    assert "est wait 38.7 h (test_only)" in best.why and "(depth)" not in best.why and "4 SU" in best.why
+    # downwards: 1 h where depth said 12 h -- the clause is replaced in place, never appended twice
+    placer.apply_estimate(trace_opt, est_start_ts=NOW["trace"] + 3600, now_ts=NOW["trace"])
+    assert trace_opt.est_wait_h == 1.0 and trace_opt.score_h == pytest.approx(before_trace - 11.0)
+    assert trace_opt.why.count("est wait") == 1
+    assert trace_opt.why.startswith("queue ahead 245 (242 untyped); est wait 1.0 h (test_only)")
+    # history under a third of the test-only wins the estimate and the score; both numbers stay in why
+    placer.apply_estimate(trace_opt, est_start_ts=NOW["trace"] + 36 * 3600, now_ts=NOW["trace"], hist_h=2.0)
+    assert trace_opt.est_wait_src == "history" and trace_opt.est_wait_h == 2.0
+    assert trace_opt.score_h == pytest.approx(before_trace - 10.0)
+    assert "est wait 2.0 h (history)" in trace_opt.why and "test-only said 36.0 h, history 2.0 h" in trace_opt.why
+    # history alone, then no estimate at all (the option is left exactly as it was)
+    placer.apply_estimate(trace_opt, est_start_ts=None, now_ts=NOW["trace"], hist_h=3.0)
+    assert trace_opt.est_wait_src == "history" and trace_opt.score_h == pytest.approx(before_trace - 9.0)
+    frozen = trace_opt.model_copy()
+    assert placer.apply_estimate(trace_opt, est_start_ts=None, now_ts=None) == frozen
+    # the ranking that follows apply_estimate sorts by score_h: the former best is now the worst feasible row
+    feasible = sorted((o for o in options if o.feasible), key=lambda o: (o.score_h, o.est_wait_h or 0.0, o.target))
+    assert feasible[-1] is best and feasible[0] is not best
+    # a why without the clause (e.g. rebuilt by a caller) gets it appended rather than silently lacking it
+    bare = placer.PlanOption(target="x:p", why="queued locally until a slot frees (8/8)", score_h=4.0, est_wait_h=0.0)
+    placer.apply_estimate(bare, est_start_ts=7200, now_ts=0)
+    assert bare.why == "queued locally until a slot frees (8/8); est wait 2.0 h (test_only)" and bare.score_h == 6.0
+
+
+async def test_estimate_top_ranks_on_the_test_only_wait(world):
+    # plan_job's --test-only pass: the provisional best is told to wait two days, everything else may start now
+    from slurm_mcp.tools.placement import MAX_TEST_ONLY, _estimate_top
+
+    options = scored_options(world)
+    first = options[0].target
+    probed = []
+
+    class Submitter:
+        async def estimate_target(self, spec_, target):
+            probed.append(target)
+            return {"est_start_ts": NOW["bridges2"] + (48 * 3600 if target == first else 0)}
+
+    class Service:
+        def __init__(self):
+            self.components = {"submitter": Submitter()}
+
+    out = await _estimate_top(Service(), spec(cluster=None), options, {"now": NOW})
+    feasible = [o for o in out if o.feasible]
+    assert len(probed) == MAX_TEST_ONLY and probed[0] == first
+    assert feasible[0].target != first and feasible[0].est_wait_src == "test_only" and feasible[0].est_wait_h == 0.0
+    moved = feasible[-1]
+    assert moved.target == first and moved.est_wait_h == 48.0 and moved.est_wait_src == "test_only"
+    assert moved.score_h == pytest.approx(5.0 + 48.0) and "est wait 48.0 h (test_only)" in moved.why
+    assert [o.score_h for o in feasible] == sorted(o.score_h for o in feasible)
+    assert all(o.est_wait_src == "depth" for o in feasible if o.target not in probed)
+    assert placer.recommended(out) == feasible[0].target

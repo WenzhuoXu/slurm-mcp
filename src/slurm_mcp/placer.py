@@ -555,24 +555,53 @@ def history_wait_h(rows, target_key: str, now_ts=None):
     return round(median / 3600.0, 3)
 
 
+_EST_WAIT_CLAUSE = re.compile(r"est wait [0-9.]+ h \((?:depth|history|none|test_only)\)")
+
+
+def _refresh_why(option: PlanOption) -> None:
+    """Make the ``est wait X h (src)`` clause of ``why`` quote the option's current estimate (appended if absent)."""
+    clause = f"est wait {option.est_wait_h or 0.0:.1f} h ({option.est_wait_src})"
+    if _EST_WAIT_CLAUSE.search(option.why):
+        option.why = _EST_WAIT_CLAUSE.sub(clause, option.why, count=1)
+    else:
+        option.why = "; ".join(b for b in (option.why, clause) if b)
+
+
+def _set_estimate(option: PlanOption, wait_h: float, src: str) -> None:
+    """Replace the wait estimate and keep ``score_h`` and ``why`` consistent with it.
+
+    The section 8 score is linear in ``est_wait_h``, so shifting it by the change in wait is the same as scoring
+    again, and needs none of the spec/policy/cost/risk inputs that :func:`score` takes. Relies on ``score_h``
+    having been computed from the estimate the option carries on entry, which :func:`rank` and
+    :func:`enrich_options` both guarantee.
+    """
+    before = option.est_wait_h or 0.0
+    option.est_wait_h = wait_h
+    option.est_wait_src = src
+    if option.score_h is not None:
+        option.score_h = round(option.score_h - before + wait_h, 3)
+    _refresh_why(option)
+
+
 def apply_estimate(option: PlanOption, *, est_start_ts, now_ts, hist_h=None) -> PlanOption:
     """Fold a ``sbatch --test-only`` start time (and optional history) into an option (section 8 Estimates).
 
     ``--test-only`` wins over depth and is never overridden downwards; history replaces it only when far lower
-    (under a third), and the test-only number is then quoted in ``why``.
+    (under a third), and the test-only number is then quoted in ``why``. ``score_h`` and the ``est wait`` clause
+    of ``why`` follow the new estimate, so callers that re-sort by ``score_h`` afterwards (``plan_job`` and the
+    submitter) rank on the test-only number. Observed 2026-10-06 on Orchard before this: a 38.7 h test-only wait
+    reported next to a score and a ``why`` still built from the 2.5 h depth guess, and ranked by it.
     """
     if est_start_ts is not None and now_ts is not None:
         wait_h = max(0.0, (int(est_start_ts) - int(now_ts)) / 3600.0)
         option.est_start_ts = int(est_start_ts)
-        option.est_wait_h = round(wait_h, 3)
-        option.est_wait_src = "test_only"
         if hist_h is not None and hist_h < wait_h / 3.0:
-            option.est_wait_h = hist_h
-            option.est_wait_src = "history"
+            _set_estimate(option, hist_h, "history")
             option.why = (option.why + "; test-only said %.1f h, history %.1f h" % (wait_h, hist_h)).strip("; ")
+        else:
+            _set_estimate(option, round(wait_h, 3), "test_only")
     elif hist_h is not None:
-        option.est_wait_h = hist_h
-        option.est_wait_src = "history"
+        _set_estimate(option, hist_h, "history")
     return option
 
 
@@ -646,8 +675,7 @@ def enrich_options(options, spec: JobSpec, caps_by_cluster: Mapping[str, Any],
         opt.risk_pct = pct or None
         hist = history_wait_h((history or {}).get(tgt.cluster), tgt.key, now_ts)
         if opt.est_wait_src == "depth" and hist is not None:
-            opt.est_wait_h = hist
-            opt.est_wait_src = "history"
+            _set_estimate(opt, hist, "history")
         if opt.feasible:
             ok, why = su_feasible(opt.cost_worst_su, caps, policy)
             if not ok:
