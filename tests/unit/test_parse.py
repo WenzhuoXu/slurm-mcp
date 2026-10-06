@@ -20,7 +20,7 @@ COVERED: dict[str, set[str]] = {cl: set() for cl in CLUSTERS}
 
 def fx(cluster: str, name: str) -> str:
     """Fixture text; records the index key (file name without extension) as covered."""
-    COVERED[cluster].add(name.rsplit(".", 1)[0])
+    COVERED.setdefault(cluster, set()).add(name.rsplit(".", 1)[0])   # orchard: spot-checked, not fully covered
     return (FIXTURES / cluster / name).read_text(encoding="utf-8")
 
 
@@ -418,6 +418,57 @@ def test_parse_df_design_form_appends_path():
                        "role": "home", "paths": ["/trace/home/wxu2", "/trace/group/biosimmlab/wxu2"]}
     assert rows[1]["path"] == "/trace/group/biosimmlab" and rows[1]["used_pct"] == 67 and rows[1]["role"] == "quota"
     assert p.parse_df([]) == [] and p.parse_df(["Filesystem 1024-blocks Used Available Capacity Mounted"]) == []
+
+
+def test_parse_du_and_expand_home():
+    assert p.parse_du(["36\t/home/wxu2", "1024 /project/community/wxu2/", "garbage", "", "x\t/y"]) == {
+        "/home/wxu2": 36, "/project/community/wxu2": 1024}
+    assert p.expand_home("$HOME", "/home/wxu2") == "/home/wxu2"
+    assert p.expand_home("${HOME}/.slurm-mcp", "/home/wxu2/") == "/home/wxu2/.slurm-mcp"
+    assert p.expand_home("~/data", "/home/wxu2") == "/home/wxu2/data"
+    assert p.expand_home("/abs", "/home/wxu2") == "/abs" and p.expand_home("$HOME/x", None) == "$HOME/x"
+    assert p.expand_home("$HOMEx", "/h") == "$HOMEx"          # only a path component boundary counts
+
+
+def test_apply_quota_limits_orchard_home():
+    """Orchard: ``df $HOME`` reports the 5 TB share (1.3 TB free) but the user has a 25 GB hard quota. The home
+    row becomes the user's view and the control root that shared the volume row is split off, so an upload
+    into home is judged against 25 GB and one into the control root still sees the volume."""
+    lines = ["10.16.0.2:/exports/homedir 5325243392 3648016384 1408775168 73% /home /home/wxu2",
+             "10.16.0.2:/exports/homedir 5325243392 3648016384 1408775168 73% /home /home/wxu2/.slurm-mcp",
+             "10.73.0.66:/nfscommunity 10737418240 3643437056 7093981184 34% /project/community /project/community/wxu2"]
+    roles = {"/home/wxu2": "home", "/home/wxu2/.slurm-mcp": "control_root", "/project/community/wxu2": "remote_root"}
+    rows = p.parse_df(lines, roles)
+    assert len(rows) == 2 and rows[0]["paths"] == ["/home/wxu2", "/home/wxu2/.slurm-mcp"]
+    out = p.apply_quota_limits(rows, {"$HOME": 25}, {"/home/wxu2": 36}, "/home/wxu2", roles)
+    home = p.df_row_for_path(out, "/home/wxu2/datasets")
+    assert home["kb_total"] == 25 * 1024 ** 2 and home["kb_used"] == 36 and home["kb_free"] == 25 * 1024 ** 2 - 36
+    assert home["used_pct"] == 0.0 and home["quota_limit_gb"] == 25 and home["quota_source"] == "du"
+    assert home["role"] == "home" and home["mount"] == "/home"
+    # the control root lives inside the same 25 GB: it folds into the home row rather than keeping the volume view
+    assert home["paths"] == ["/home/wxu2", "/home/wxu2/.slurm-mcp"]
+    ctrl = p.df_row_for_path(out, "/home/wxu2/.slurm-mcp/jobs")
+    assert ctrl["kb_free"] == 25 * 1024 ** 2 - 36 and ctrl["quota_limit_gb"] == 25
+    assert sorted(r["path"] for r in out) == ["/home/wxu2", "/project/community/wxu2"]
+    proj = p.df_row_for_path(out, "/project/community/wxu2/run1")
+    assert proj["kb_free"] == 7093981184 and "quota_limit_gb" not in proj
+    # usage unknown (du timed out / not probed): the limit is the total, free is capped at the limit
+    unknown = p.df_row_for_path(p.apply_quota_limits(rows, {"/home/wxu2": 25}, {}, "/home/wxu2", roles), "/home/wxu2")
+    assert unknown["kb_total"] == 25 * 1024 ** 2 and unknown["kb_free"] == 25 * 1024 ** 2
+    assert unknown["kb_used"] is None and unknown["used_pct"] is None and "unknown" in unknown["quota_source"]
+    # a limited path that df never reported (not under any row) gets a row of its own; bad limits are ignored
+    extra = p.apply_quota_limits(rows, {"/scratch/wxu2": 100, "/home/wxu2": "lots", "/x": 0},
+                                 {"/scratch/wxu2": 2048}, "/home/wxu2", roles)
+    scratch = p.df_row_for_path(extra, "/scratch/wxu2/a")
+    assert scratch["kb_total"] == 100 * 1024 ** 2 and scratch["kb_used"] == 2048 and scratch["mount"] is None
+    assert p.df_row_for_path(extra, "/home/wxu2")["kb_free"] == 1408775168 and p.df_row_for_path(extra, "/x") is None
+    # a nested path on a different mount is its own filesystem and keeps its own figures
+    bind = p.parse_df(lines + ["tmpfs 1048576 0 1048576 0% /home/wxu2/cache /home/wxu2/cache"], roles)
+    folded = p.apply_quota_limits(bind, {"$HOME": 25}, {"/home/wxu2": 36}, "/home/wxu2", roles)
+    assert p.df_row_for_path(folded, "/home/wxu2/cache/x")["kb_free"] == 1048576
+    assert p.df_row_for_path(folded, "/home/wxu2/other")["quota_limit_gb"] == 25
+    assert p.apply_quota_limits(rows, {}, {}, "/home/wxu2") == [dict(r) for r in rows]
+    assert p.apply_quota_limits([], {"$HOME": 25}, {}, None)[0]["path"] == "$HOME"   # no home known: literal
 
 
 def test_quota_fixture_is_empty():
@@ -906,6 +957,20 @@ def test_parse_test_only_fixtures_bridges2():
         assert fx("bridges2", name + ".out") == ""
     bp = p.parse_test_only(fx("bridges2", "sbatch_test_only_bad_partition.err"), rc=1)
     assert bp["code"] == "E_PARTITION" and fx("bridges2", "sbatch_test_only_bad_partition.out") == ""
+
+
+def test_parse_test_only_fixtures_orchard_slurm_26():
+    """SLURM 26.05 prints a stray token after the timestamp ("... 2026-10-15T11:02:19 a using 2 ..."), which the
+    22.05 regex rejected; plan_job then silently fell back to queue depth on Orchard (2026-10-06)."""
+    ok = p.parse_test_only(fx("orchard", "sbatch_test_only_ok.err"), rc=0)
+    assert ok == {"ok": True, "job_id": 154512, "est_start": "2026-10-15T11:02:19", "processors": 2,
+                  "nodes": "orchard-flame-15", "partition": "preempt"}
+    bp = p.parse_test_only(fx("orchard", "sbatch_test_only_bad_partition.err"), rc=1)
+    assert bp["ok"] is False and bp["code"] == "E_PARTITION" and bp["reason"] == "Invalid partition name specified"
+    bg = p.parse_test_only(fx("orchard", "sbatch_test_only_bad_gres.err"), rc=1)
+    assert bg["ok"] is False and bg["code"] == "E_NODE_CONFIG"
+    # 26.05 answers an absurd -t with an estimate (preempt_qos has no MaxWall and --test-only does not apply MaxTime)
+    assert p.parse_test_only(fx("orchard", "sbatch_test_only_bad_time.err"), rc=0)["ok"] is True
 
 
 def test_parse_test_only_framed_and_epoch():

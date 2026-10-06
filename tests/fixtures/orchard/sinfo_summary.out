@@ -1,0 +1,6 @@
+preempt*|up|2-00:00:00|37/0/0/37|orchard-community-[0-4],orchard-flame-[0-31]
+debug|up|1:00:00|32/0/0/32|orchard-flame-[0-31]
+flame|up|28-00:00:00|32/0/0/32|orchard-flame-[0-31]
+bootstrap|up|30:00|5/0/0/5|orchard-community-[0-4]
+general|up|12:00:00|5/0/0/5|orchard-community-[0-4]
+advanced|up|1-00:00:00|5/0/0/5|orchard-community-[0-4]

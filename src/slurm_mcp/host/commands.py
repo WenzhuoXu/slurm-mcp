@@ -15,8 +15,8 @@ from collections.abc import Sequence
 from typing import Any
 
 from ..slurm.commands import (
-    MAX_CMD_BYTES, _cmds_lines, _files_lines, _get, command_bytes, effective_control_root, needs_split,
-    path_quote, rc_echo, section_echo, shell_quote,
+    MAX_CMD_BYTES, _cmds_lines, _files_lines, _get, command_bytes, du_section, effective_control_root, home_token,
+    needs_split, path_quote, rc_echo, section_echo, shell_quote,
 )
 
 PREAMBLE = "export LC_ALL=C"
@@ -89,6 +89,8 @@ def discovery(profile: Any) -> str:
         df_paths.append(path_quote(str(remote_root)))
     df_paths.append(path_quote(control_root))
     df_paths += [path_quote(str(p)) for p in quota_paths]
+    limit_paths = [path_quote(home_token(str(p))) for p in (_get(profile, "quota_limits", None) or {})]
+    df_paths += [p for p in limit_paths if p not in df_paths]
     lines = [
         PREAMBLE,
         env_line(),
@@ -113,6 +115,7 @@ def discovery(profile: Any) -> str:
         "command -v \"$t\" >/dev/null 2>&1 && echo 1 || echo 0; done",
         f"echo '::DF'; for p in {' '.join(df_paths)}; do [ -n \"$p\" ] && [ -d \"$p\" ] && "
         "df -Pk \"$p\" 2>/dev/null | tail -n +2 | sed \"s|\\$| $p|\"; done",
+        *([du_section(limit_paths)] if limit_paths else []),
         # Who else is on the machine: etiquette on a shared box needs a name, not just a load average.
         "echo '::WHO'; who 2>/dev/null | head -20",
         f"echo '::HELPER'; cat {path_quote(control_root + '/bin/VERSION')} 2>/dev/null",

@@ -148,6 +148,8 @@ def discovery(profile: Any) -> str:
     df_paths.append(path_quote(control_root))
     df_paths += ['"${PROJECT:-}"', '"${GROUP:-}"']
     df_paths += [path_quote(str(p)) for p in quota_paths]
+    limit_paths = [path_quote(home_token(str(p))) for p in (_get(profile, "quota_limits", None) or {})]
+    df_paths += [p for p in limit_paths if p not in df_paths]
     lines = [
         PREAMBLE,
         # id -Gn lists EVERY group; AllowGroups on a partition is usually a supplementary group (measured on
@@ -170,11 +172,29 @@ def discovery(profile: Any) -> str:
         f"echo '::DF'; for p in {' '.join(df_paths)}; do [ -n \"$p\" ] && [ -d \"$p\" ] && "
         "df -Pk \"$p\" 2>/dev/null | tail -n +2 | sed \"s|\\$| $p|\"; done",
     ]
+    if limit_paths:
+        lines.append(du_section(limit_paths))
     if balance_command:
         lines.append(f"echo '::BALANCE'; {balance_command} 2>/dev/null | head -40")
     lines.append(f"echo '::HELPER'; cat {path_quote(control_root + '/bin/VERSION')} 2>/dev/null")
     lines.append("echo '::END'")
     return "\n".join(lines)
+
+
+def home_token(path: str) -> str:
+    """``~`` / ``~/x`` -> ``$HOME`` / ``$HOME/x`` so :func:`path_quote` keeps it expandable on the cluster."""
+    return "$HOME" + path[1:] if path == "~" or path.startswith("~/") else path
+
+
+def du_section(limit_paths: Sequence[str]) -> str:
+    """``::DU``: ``du -sk`` of every ``quota_limits`` path (design section 6.1), 60 s each when ``timeout`` exists.
+
+    ``df`` cannot see a per-user quota inside a shared volume; ``du`` can measure what the user has in it. A
+    home that takes longer than a minute to walk is reported with usage unknown rather than stalling discovery.
+    """
+    return (f"echo '::DU'; for p in {' '.join(limit_paths)}; do [ -n \"$p\" ] && [ -d \"$p\" ] && "
+            "{ if command -v timeout >/dev/null 2>&1; then timeout 60 du -skx \"$p\"; else du -skx \"$p\"; fi; } "
+            "2>/dev/null | tail -1; done")
 
 
 def helper_deploy_check(control_root: str) -> str:
@@ -405,7 +425,8 @@ __all__ = [
     "PREAMBLE", "MAX_CMD_BYTES", "SACCT_CHUNK", "TICK_SQUEUE_FORMAT", "TICK_RESTARTS_FORMAT", "TICK_SACCT_FIELDS",
     "RECOVER_FIELDS", "ENRICH_FIELDS", "BACKFILL_FIELDS", "SINFO_FORMAT", "SNAPSHOT_NODES_FORMAT",
     "ASSOC_FIELDS", "QOS_FIELDS", "SSHARE_FIELDS", "CONFIG_GREP", "TOOLS",
-    "shell_quote", "path_quote", "join_args", "join_ids", "chunks", "command_bytes", "needs_split",
+    "shell_quote", "path_quote", "home_token", "du_section", "join_args", "join_ids", "chunks", "command_bytes",
+    "needs_split",
     "rc_echo", "section_echo", "effective_control_root", "discovery", "helper_deploy_check", "backfill_history", "tick", "recheck_pending",
     "snapshot", "submit", "strip_for_test_only", "test_only", "cancel", "hold", "release", "requeue",
     "update_dependency", "show_job",

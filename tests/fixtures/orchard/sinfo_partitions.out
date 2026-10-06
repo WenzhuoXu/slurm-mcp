@@ -1,0 +1,15 @@
+preempt*|up|2-00:00:00|5|mix-|626/414/0/1040|gpu:8|1860368|5/0/0/5|orchard-community-1,orchard-flame-[8,27-28,31]
+preempt*|up|2-00:00:00|6|mix|754/494/0/1248|gpu:8|1860368|6/0/0/6|orchard-community-[0,2-4],orchard-flame-[15,22]
+preempt*|up|2-00:00:00|26|alloc|5408/0/0/5408|gpu:8|1860368|26/0/0/26|orchard-flame-[0-7,9-14,16-21,23-26,29-30]
+debug|up|1:00:00|4|mix-|426/406/0/832|gpu:8|1860368|4/0/0/4|orchard-flame-[8,27-28,31]
+debug|up|1:00:00|2|mix|200/216/0/416|gpu:8|1860368|2/0/0/2|orchard-flame-[15,22]
+debug|up|1:00:00|26|alloc|5408/0/0/5408|gpu:8|1860368|26/0/0/26|orchard-flame-[0-7,9-14,16-21,23-26,29-30]
+flame|up|28-00:00:00|4|mix-|426/406/0/832|gpu:8|1860368|4/0/0/4|orchard-flame-[8,27-28,31]
+flame|up|28-00:00:00|2|mix|200/216/0/416|gpu:8|1860368|2/0/0/2|orchard-flame-[15,22]
+flame|up|28-00:00:00|26|alloc|5408/0/0/5408|gpu:8|1860368|26/0/0/26|orchard-flame-[0-7,9-14,16-21,23-26,29-30]
+bootstrap|up|30:00|1|mix-|200/8/0/208|gpu:8|1860368|1/0/0/1|orchard-community-1
+bootstrap|up|30:00|4|mix|554/278/0/832|gpu:8|1860368|4/0/0/4|orchard-community-[0,2-4]
+general|up|12:00:00|1|mix-|200/8/0/208|gpu:8|1860368|1/0/0/1|orchard-community-1
+general|up|12:00:00|4|mix|554/278/0/832|gpu:8|1860368|4/0/0/4|orchard-community-[0,2-4]
+advanced|up|1-00:00:00|1|mix-|200/8/0/208|gpu:8|1860368|1/0/0/1|orchard-community-1
+advanced|up|1-00:00:00|4|mix|554/278/0/832|gpu:8|1860368|4/0/0/4|orchard-community-[0,2-4]

@@ -15,7 +15,10 @@ machines get from slurm-mcp itself, including picking GPUs nobody else is using.
 
 Verified against **CMU TRACE** and **PSC Bridges-2** (both SLURM 22.05.11): connection, discovery, quota and
 placement on both; the full submit → monitor → logs → collect loop and held allocations on TRACE. Every
-number in the figures is from a recorded run on 2026-09-02.
+number in the figures is from a recorded run on 2026-09-02. **CMU Orchard** (SLURM 26.05.2, reachable only
+through a Google Cloud IAP tunnel) joined on 2026-10-06: connection through the tunnel, discovery, status,
+placement, files and commands, with its command outputs captured as fixtures. No job has run there yet: the
+queue was days deep that afternoon.
 
 The no-scheduler path is verified the same way, plus end to end on a real lab machine (**CMU DRC**, 4 × RTX 4000
 Ada, Ubuntu 22.04, no scheduler, shared with other users): discovery, per-device occupancy, a 1-GPU job from
@@ -69,10 +72,32 @@ path such as `--remote-root /home/wxu/work`, or MSYS rewrites it into a Windows 
 .venv/Scripts/slurm-mcp auth set drc
 ```
 
+Or a cluster whose login node has **no public SSH**. CMU **Orchard** sits behind Google Cloud's Identity-Aware
+Proxy, so every connection runs through a `gcloud` tunnel. Install the Google Cloud CLI, run `gcloud auth login`
+and one `gcloud compute ssh orchard-login-001 --tunnel-through-iap --zone us-central1-c --project cmu-gpu-cloud`
+in your own terminal (that creates and registers `~/.ssh/google_compute_engine`), then:
+
+```powershell
+.\.venv\Scripts\slurm-mcp.exe cluster add orchard --host orchard-login-001 --user <andrew-id> --account ccm --iap-tunnel --gcloud-project cmu-gpu-cloud --gcloud-zone us-central1-c --remote-root /project/community/<andrew-id> --control-root '$HOME/.slurm-mcp' --quota-limit '$HOME=25' --note '/project/community is wiped every two weeks: collect results promptly'
+.\.venv\Scripts\slurm-mcp.exe test orchard
+```
+
+`--iap-tunnel` composes the tunnel command (`gcloud compute start-iap-tunnel %h %p --listen-on-stdin ...`),
+finds `gcloud` on PATH or in the Cloud SDK's default folder, and uses the key gcloud generated, so there is no
+password to store. Any other OpenSSH-style proxy works too: `--proxy-command "ssh -W %h:%p jump.example.org"`.
+The proxy's stderr never touches the SSH stream (a chatty `gcloud` would otherwise corrupt the session) and is
+quoted back when a connect fails, so an expired Google session reads "run 'gcloud auth login'", not "unreachable".
+
+The storage flags matter on every cluster whose home is a **25 GB hard quota inside a multi-terabyte share**
+(Orchard, TRACE): `df` reports the share, so `--quota-limit '$HOME=25'` makes slurm-mcp measure your home with
+`du` and refuse an upload that would not fit, `--remote-root` keeps work off it, `--control-root` keeps the
+control files on a filesystem that is not purged, and `--note` repeats a standing warning in `clusters()`.
+
 `auth set` prompts at your own terminal and stores the password in the OS keyring. It refuses to read from a
 pipe, so nothing else can feed it one, and the password never reaches a config file, a log or a command line.
 Useful extras on `cluster add`: `--data-host` (a dedicated transfer node), `--remote-root` (where work goes),
-`--account`, `--partition`. On `host add`: `--gpus-exclude 3` (never touch device 3 — the one driving a display)
+`--control-root` (where the control files go), `--quota-limit '$HOME=25'` (a per-user quota `df` cannot see),
+`--note` (a standing warning repeated in `clusters()`), `--account`, `--partition`. On `host add`: `--gpus-exclude 3` (never touch device 3 — the one driving a display)
 and `--max-gpus 2` (never hold more than two of the machine's GPUs at once, because other people use it too).
 
 `cluster add`/`host add` refuse a `--remote-root` that Git Bash mangled into `C:/Program Files/Git/...` rather
@@ -207,6 +232,7 @@ result of `alloc_run` against TRACE:
 |---|---|
 | `E_AUTH` | no password stored, or it changed. `slurm-mcp auth set <cluster>` in your own terminal |
 | `E_UNREACHABLE` on TRACE | off campus without the VPN. Connect Cisco Secure Client to `vpn.cmu.edu` |
+| `E_UNREACHABLE` on Orchard | the Google session expired: the message quotes gcloud. `gcloud auth login` in your own terminal, then `clusters(refresh=True)` |
 | `E_HOSTKEY` | the host key changed for an address seen before. Confirm with the site, then `slurm-mcp hostkeys forget <cluster>` |
 | `E_QUOTA` | the destination is full. The message names the free space and your five largest files |
 | `E_QOS` on Bridges-2 | that partition needs an explicit QOS; the server picks one, but `RM*` needs `--qos=low` without an RM allocation |

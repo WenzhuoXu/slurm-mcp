@@ -188,6 +188,90 @@ def test_target_enabled_and_globs():
 
 # --- supplementary groups decide partition access (measured on TRACE 2026-09-02) ---------------------------
 
+def test_assoc_for_per_partition_associations_orchard_shape():
+    """Orchard (SLURM 26.05) gives one association per partition: ``ccm/advanced`` with ``adv_4gpu_qos`` and
+    ``ccm/preempt`` with ``preempt_qos``. The partition's own row must govern access, QOS and limits; through the
+    primary row alone the default partition looked inaccessible and got no QOS (seen 2026-10-06)."""
+    adv = {"account": "ccm", "partition": "advanced", "qos_list": ["adv_4gpu_qos"], "default_qos": "adv_4gpu_qos",
+           "max_jobs": 6, "max_wall_s": None}
+    pre = {"account": "ccm", "partition": "preempt", "qos_list": ["preempt_qos"], "default_qos": "preempt_qos",
+           "max_jobs": None, "max_wall_s": None}
+    parts = {
+        "advanced": {"name": "advanced", "allow_groups": ["ALL"], "allow_accounts": ["ALL"],
+                     "allow_qos": ["adv_4gpu_qos"], "qos": "adv_4gpu_qos", "max_time_s": 86400},
+        "preempt": {"name": "preempt", "allow_groups": ["ALL"], "allow_accounts": ["ALL"],
+                    "allow_qos": ["preempt_qos"], "qos": "preempt_qos", "max_time_s": 2 * 86400},
+        "flame": {"name": "flame", "allow_groups": ["ALL"], "allow_accounts": ["ALL"],
+                  "allow_qos": ["flame-8gpu_qos"], "qos": None, "max_time_s": 28 * 86400},
+    }
+    caps = {"default_account": "ccm", "assoc": adv, "assocs": [adv, pre], "partitions": parts,
+            "qos": {"adv_4gpu_qos": {"max_jobs_pu": 6}, "preempt_qos": {"max_jobs_pu": 24}},
+            "groups": ["users", "community"]}
+    assert D.assoc_for(caps, "preempt") == pre and D.assoc_for(caps, "advanced") == adv
+    assert D.assoc_for(caps, "flame") == adv              # nothing names it: the primary row, which excludes it
+    assert D.partition_accessible(parts["preempt"], caps) is True
+    assert D.partition_accessible(parts["advanced"], caps) is True
+    assert D.partition_accessible(parts["flame"], caps) is False
+    prof = profile_for("trace")
+    assert D.qos_for_partition(caps, prof, "preempt") == ["preempt_qos"]
+    assert D.qos_for_partition(caps, prof, "advanced") == ["adv_4gpu_qos"]
+    assert D.effective_limits(caps, "preempt")["max_jobs_pu"] == 24
+    assert D.effective_limits(caps, "advanced")["max_jobs_pu"] == 6
+    # a classic cluster: the partition-less row of the default account wins over rows of other accounts
+    acc = {"account": "biosimmlab", "partition": None, "qos_list": ["normal"], "default_qos": "normal"}
+    other = {"account": "otherlab", "partition": None, "qos_list": ["x"], "default_qos": "x"}
+    assert D.assoc_for({"default_account": "biosimmlab", "assoc": acc, "assocs": [other, acc]}, "batch") == acc
+    assert D.assoc_for({"assoc": acc}, "batch") == acc and D.assoc_for({}, None) == {}
+
+
+def test_orchard_fixtures_slurm_26_discovery():
+    """``tests/fixtures/orchard`` (captured 2026-10-06, SLURM 26.05.2, Google Cluster Toolkit): the 26.05 output
+    of scontrol/sinfo/sacctmgr parses, per-partition associations resolve, and QOS-based preemption is seen."""
+    caps, _ = caps_for("orchard")
+    parts = caps["partitions"]
+    assert set(parts) == {"preempt", "advanced", "general", "bootstrap", "debug", "flame"}
+    assert parts["preempt"]["default"] and parts["preempt"]["preempt_mode"] == ["REQUEUE"]
+    assert parts["preempt"]["gpu_total"] == 296 and parts["preempt"]["max_time_s"] == 2 * 86400
+    assert parts["preempt"]["gres_type_list"] == []                      # gpu:8 untyped: --gres=gpu:N, no type
+    assert caps["sinfo"]["preempt"]["gres"][None]["per_node"] == 8        # key None in memory, "null" on disk
+    assert parts["preempt"]["accessible"] and parts["preempt"]["qos_candidates"] == ["preempt_qos"]
+    assert parts["advanced"]["accessible"] and parts["advanced"]["qos_candidates"] == ["adv_4gpu_qos"]
+    assert parts["preempt"]["limits"]["max_jobs_pu"] == 24 and parts["advanced"]["limits"]["max_jobs_pu"] == 6
+    assert not any(parts[p]["accessible"] for p in ("general", "bootstrap", "debug", "flame"))
+    assert len(caps["assocs"]) == 2 and caps["assoc"]["partition"] == "advanced"
+    assert D.assoc_for(caps, "preempt")["qos_list"] == ["preempt_qos"]   # the capture has no DefaultQOS column
+    # (GraceTime, 120 s live, is not in the captured sacctmgr columns)
+    assert caps["qos"]["preempt_qos"]["max_tres_pu"] == {"gres/gpu": 32, "node": 4}
+    assert caps["preempt_type"] == "preempt/qos" and caps["preempt_mode"] == ["REQUEUE"]
+    assert bool(caps["job_requeue"]) is True and caps["kill_wait_s"] == 30
+    assert caps["cmd_timeout_s"] == 120 and caps["su_balance"] is None
+    assert all(parts[p]["charge"] == "free" for p in ("preempt", "advanced"))   # no TRESBillingWeights, no su_rates
+    assert caps["tools"]["jq"] and caps["tools"]["rsync"] and caps["tools"]["seff"]
+
+
+def test_quota_limits_flow_from_probe_to_caps():
+    """``profile.quota_limits`` + a ``::DU`` section: the home row in caps becomes the 25 GB view."""
+    from unit.fake_transport import framed_discovery, profile_for
+    from slurm_mcp.slurm.parse import df_row_for_path
+    prof = profile_for("orchard", quota_limits={"$HOME": 25}, remote_root="/project/community/wxu2")
+    text = framed_discovery("orchard", du=["36\t/home/wxu2"])
+    caps = parse_discovery(parse_sections(text), prof, cluster="orchard")
+    home = df_row_for_path(caps["df"], "/home/wxu2/datasets")
+    assert home["path"] == "/home/wxu2" and home["quota_limit_gb"] == 25 and home["kb_total"] == 25 * 1024 ** 2
+    assert home["kb_used"] == 36 and home["used_pct"] == 0.0 and home["kb_free"] == 25 * 1024 ** 2 - 36
+    assert home["role"] == "home" and home["mount"] == "/home"
+    # the capture's path-less volume row (/home, 5 TB) must not also pose as "home"
+    assert [r["role"] for r in caps["df"] if r["path"] == "/home"] == ["group"]
+    # without a ::DU section the limit still applies, usage unknown
+    caps2 = parse_discovery(parse_sections(framed_discovery("orchard")), prof, cluster="orchard")
+    home2 = df_row_for_path(caps2["df"], "/home/wxu2")
+    assert home2["kb_total"] == 25 * 1024 ** 2 and home2["kb_used"] is None and home2["kb_free"] == 25 * 1024 ** 2
+    # no limits configured: df untouched, the volume row keeps the home role by prefix as before
+    caps3 = parse_discovery(parse_sections(framed_discovery("orchard")), profile_for("orchard"), cluster="orchard")
+    volume = df_row_for_path(caps3["df"], "/home/wxu2")
+    assert "quota_limit_gb" not in volume and volume["path"] == "/home" and volume["role"] == "home"
+
+
 def test_partition_accessible_matches_any_of_the_users_groups():
     """AllowGroups is normally a SUPPLEMENTARY group.
 

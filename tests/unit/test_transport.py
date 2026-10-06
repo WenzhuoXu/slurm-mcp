@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import sys
 from pathlib import Path
 
 import asyncssh
@@ -835,3 +836,139 @@ async def test_live_permission_denied_latches(tmp_path, monkeypatch):
     finally:
         srv.close()
         await srv.wait_closed()
+
+
+# --- proxy tunnel (profile.proxy_command: hosts with no public SSH, e.g. CMU Orchard behind gcloud IAP) ----
+
+RELAY = Path(__file__).resolve().parents[1] / "proxy_relay.py"
+
+
+def _relay(*flags: str) -> list[str]:
+    return [sys.executable, str(RELAY), "%h", "%p", *flags]
+
+
+def test_expand_proxy_command():
+    cmd = ["gcloud", "compute", "start-iap-tunnel", "%h", "%p", "--listen-on-stdin", "100%%", "a%hb"]
+    assert T.expand_proxy_command(cmd, "orchard-login-001", 22) == [
+        "gcloud", "compute", "start-iap-tunnel", "orchard-login-001", "22", "--listen-on-stdin", "100%",
+        "aorchard-login-001b"]
+
+
+def test_connect_options_proxy_profile(tmp_path):
+    p = _profile(auth="key", key_path="C:/k/id", proxy_command=["relay", "%h", "%p", "--zone", "z"])
+    t = SSHTransport(p, store=_store(tmp_path))
+    o = t._connect_options()
+    assert isinstance(o["tunnel"], T.ProxyTunnel)
+    assert o["tunnel"].command == ["relay", "login.example.org", "22", "--zone", "z"]
+    assert "proxy_command" not in o and t.proxied and t._tunnel is o["tunnel"]
+    # the transfer role expands %h/%p with *its* endpoint
+    tt = SSHTransport(p, host="data.example.org", port=2222, role="transfer", store=_store(tmp_path))
+    assert tt._connect_options()["tunnel"].command[1:3] == ["data.example.org", "2222"]
+    plain = SSHTransport(_profile(), store=_store(tmp_path))
+    assert not plain.proxied and "tunnel" not in plain._connect_options() and plain.proxy_hint() is None
+
+
+def test_hpc_client_records_the_proxy_pseudo_address(tmp_path):
+    """Behind a proxy asyncssh reports no peer address; one pseudo address keeps the change rule alive."""
+    store, key = _store(tmp_path), _key()
+    c = HpcClient(store, "orchard-login-001", 22, cluster="orchard")
+    assert c.validate_host_public_key("orchard-login-001", "", 22, key)
+    assert store.seen_addrs("orchard-login-001") == {T.PROXY_ADDR: [key.get_fingerprint()]}
+    assert c.accepted == [f"new host key for orchard-login-001 from proxy {key.get_fingerprint()}"]
+    c2 = HpcClient(store, "orchard-login-001", 22, cluster="orchard")
+    assert not c2.validate_host_public_key("orchard-login-001", "", 22, _key())
+    assert isinstance(c2.changed, HostKeyChanged) and c2.changed.addr == T.PROXY_ADDR
+
+
+def test_proxy_tunnel_diagnostics():
+    t = T.ProxyTunnel(["gcloud.cmd", "compute", "start-iap-tunnel"], cluster="orchard", keep_lines=2)
+    t._stderr(b"WARNING: one\nERROR: (gcloud) Reauthentication required.\nPlease run gcloud auth log")
+    assert list(t.stderr_tail) == ["WARNING: one", "ERROR: (gcloud) Reauthentication required."]
+    assert not t.auth_problem()                 # still running: no verdict
+    t.returncode = 1
+    assert t.auth_problem() and "gcloud auth login" in t.hint()
+    assert T.ProxyTunnel(["ssh", "-W"]).hint().startswith("re-authenticate")
+    with pytest.raises(ValueError):
+        T.ProxyTunnel([])
+
+
+@pytest.mark.asyncio
+async def test_live_proxy_tunnel_keeps_stderr_out_of_the_stream(tmp_path, monkeypatch):
+    """The reason ProxyTunnel exists: a proxy that talks on stderr (gcloud does) must not corrupt the session.
+
+    asyncssh's own ``proxy_command`` feeds stderr into the SSH stream; a line after the handshake then costs a
+    dropped connection and ~2 min of keepalives (observed 2026-10-06). Here the chatter is logged instead.
+    """
+    monkeypatch.setattr(T.credentials, "get_password", lambda p: "secret")
+    srv = await _listen(asyncssh.generate_private_key("ssh-ed25519"))
+    port = srv.sockets[0].getsockname()[1]
+    prof = _profile(host="127.0.0.1", port=port, proxy_command=_relay("--stderr-before", "--stderr-after", "0.3"))
+    t = SSHTransport(prof, store=_store(tmp_path), connect_timeout=15)
+    try:
+        res = await t.run("ping", login_shell=False)
+        assert res.stdout == "pong\n"
+        await asyncio.sleep(0.8)                       # the late stderr line has landed mid-session by now
+        res = await t.run("ping", login_shell=False)
+        assert res.stdout == "pong\n" and t.reconnects == 0 and t.connected
+        tail = list(t._tunnel.stderr_tail)
+        assert any("before the handshake" in line for line in tail)
+        assert any("after the handshake" in line for line in tail)
+        assert t.hostkey_notices[0].startswith("new host key for 127.0.0.1 from proxy ")
+        both = await asyncio.gather(t.run("ping", login_shell=False), t.run("ping", login_shell=False))
+        assert [r.stdout for r in both] == ["pong\n", "pong\n"]   # two channels over the one tunnel
+        tunnel = t._tunnel
+        await t.close()
+        await asyncio.wait_for(tunnel.wait_closed(), 5)  # the child is gone with the connection, not orphaned
+        assert tunnel.exited and not t.connected
+    finally:
+        srv.close()
+        await srv.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_proxy_that_blames_credentials_is_unreachable_at_once(tmp_path, monkeypatch):
+    """gcloud's "Reauthentication required": E_UNREACHABLE with the gcloud hint, no retries, no E_AUTH latch
+    (the SSH password/key is not what is wrong)."""
+    monkeypatch.setattr(T.credentials, "get_password", lambda p: "secret")
+    prof = _profile(host="127.0.0.1", port=1, proxy_command=_relay("--fail-auth", "--as", "gcloud"))
+    t = SSHTransport(prof, store=_store(tmp_path), connect_timeout=15)
+    t.retry_backoff_s = 0.0
+    attempts = 0
+    orig = t.connect
+
+    async def counting():
+        nonlocal attempts
+        attempts += 1
+        return await orig()
+
+    monkeypatch.setattr(t, "connect", counting)
+    with pytest.raises(Unreachable) as ei:
+        await t.ensure_connected()
+    msg = str(ei.value)
+    assert "Reauthentication required" in msg and "gcloud auth login" in msg and ei.value.code == "E_UNREACHABLE"
+    assert attempts == 1 and not t.auth_failed
+    assert t.proxy_hint() and "exited 1" in t.proxy_hint()
+
+
+@pytest.mark.asyncio
+async def test_proxy_that_dies_is_unreachable_with_its_last_words(tmp_path, monkeypatch):
+    monkeypatch.setattr(T.credentials, "get_password", lambda p: "secret")
+    prof = _profile(host="127.0.0.1", port=1, proxy_command=_relay("--die", "tunnel backend not reachable"))
+    t = SSHTransport(prof, store=_store(tmp_path), connect_timeout=15)
+    t.retry_backoff_s = 0.0
+    with pytest.raises(Unreachable) as ei:
+        await t.ensure_connected(retries=1)
+    msg = str(ei.value)
+    assert "through python" in msg and "(exit 3)" in msg and "tunnel backend not reachable" in msg
+    assert "TCP closed" not in msg            # nothing was probed: there is no TCP path to probe
+
+
+@pytest.mark.asyncio
+async def test_proxy_command_not_found_is_unreachable_immediately(tmp_path, monkeypatch):
+    monkeypatch.setattr(T.credentials, "get_password", lambda p: "secret")
+    prof = _profile(host="127.0.0.1", port=1, proxy_command=["no-such-proxy-binary-xyz", "%h", "%p"])
+    t = SSHTransport(prof, store=_store(tmp_path), connect_timeout=15)
+    t.retry_backoff_s = 0.0
+    with pytest.raises(Unreachable) as ei:
+        await t.ensure_connected()
+    assert "proxy command not found: no-such-proxy-binary-xyz" in str(ei.value)

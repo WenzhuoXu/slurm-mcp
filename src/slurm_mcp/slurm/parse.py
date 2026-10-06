@@ -788,6 +788,96 @@ def df_row_for_path(rows: Sequence[Mapping[str, Any]], path: str) -> dict[str, A
     return best
 
 
+def expand_home(path: str, home: str | None) -> str:
+    """A profile path's leading ``$HOME``/``${HOME}``/``~`` -> the discovered home (unchanged without one)."""
+    p = str(path)
+    for token in ("${HOME}", "$HOME", "~"):
+        if p == token or p.startswith(token + "/"):
+            return (home.rstrip("/") + p[len(token):]) if home else p
+    return p
+
+
+def parse_du(lines: Sequence[str]) -> dict[str, int]:
+    """``::DU`` rows (``du -sk <path>``: ``<kb><tab><path>``) -> ``{path: kb}``; anything else is skipped."""
+    out: dict[str, int] = {}
+    for line in lines:
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            out[parts[1].strip().rstrip("/") or "/"] = int(parts[0])
+    return out
+
+
+def apply_quota_limits(rows: Sequence[Mapping[str, Any]], limits: Mapping[str, float] | None,
+                       du: Mapping[str, int] | None, home: str | None,
+                       roles: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
+    """Per-user limits the filesystem does not report (``profile.quota_limits``, design section 6.1 ``::DU``).
+
+    ``df`` sees the volume: on Orchard ``df $HOME`` says 1.3 TB free of a 5 TB share and on TRACE 932 TB, while
+    the user's home is a 25 GB hard quota on both, so the quota guard of section 5.5 would wave through an
+    upload the server then refuses with "Disk quota exceeded". For every limited path (``$HOME`` expanded) the
+    row that governs it becomes the user's view: ``kb_total`` = the limit, ``kb_used`` = ``du -sk`` of the path,
+    ``kb_free`` = limit - used, ``used_pct`` recomputed, ``quota_limit_gb`` recorded. A path that shared a
+    volume row with others (home and a control root under it) is split into its own row so
+    :func:`df_row_for_path` keeps answering per destination. Without a ``du`` figure (timed out, not probed)
+    the row reports the limit as total, usage unknown, and free capped at the limit.
+    """
+    out = [dict(r, paths=list(r.get("paths") or ([r["path"]] if r.get("path") else []))) for r in rows]
+    for raw, gb in (limits or {}).items():
+        try:
+            limit_kb = int(float(gb) * 1024 * 1024)
+        except (TypeError, ValueError):
+            continue
+        if limit_kb <= 0:
+            continue
+        lp = expand_home(str(raw), home).rstrip("/") or "/"
+        base = df_row_for_path(out, lp)
+        row: dict[str, Any] | None = None
+        for r in out:
+            if lp in r["paths"]:
+                if r["paths"] == [lp]:
+                    row = r
+                else:                              # the volume row also answers for other paths: split lp out
+                    r["paths"].remove(lp)
+                    if r.get("path") == lp:
+                        r["path"] = r["paths"][0]
+                        r["role"] = (roles or {}).get(r["path"], r.get("role"))
+                break
+        if row is None:
+            row = {"mount": None, "filesystem": None, "kb_total": None, "kb_used": None, "kb_free": None,
+                   "used_pct": None, "role": None}
+            if base:
+                row.update(mount=base.get("mount"), filesystem=base.get("filesystem"))
+            row.update(path=lp, paths=[lp], role=(roles or {}).get(lp) or (base or {}).get("role"))
+            out.append(row)
+        # Everything under the limited path shares its quota: a control root inside home must be judged by the
+        # 25 GB, not by the volume row it was split into. Rows on the same mount whose paths sit under lp fold in.
+        for other in list(out):
+            if other is row:
+                continue
+            nested = [p for p in other["paths"] if p == lp or p.startswith(lp + "/")]
+            if not nested or other.get("mount") != row.get("mount"):
+                continue
+            row["paths"] += [p for p in nested if p not in row["paths"]]
+            other["paths"] = [p for p in other["paths"] if p not in nested]
+            if not other["paths"]:
+                out.remove(other)
+            elif other.get("path") in nested:
+                other["path"] = other["paths"][0]
+                other["role"] = (roles or {}).get(other["path"], other.get("role"))
+        used = (du or {}).get(lp)
+        row["quota_limit_gb"] = float(gb)
+        row["kb_total"] = limit_kb
+        if used is not None:
+            row.update(kb_used=int(used), kb_free=max(0, limit_kb - int(used)),
+                       used_pct=round(100.0 * int(used) / limit_kb, 1), quota_source="du")
+        else:
+            free = row.get("kb_free")
+            row.update(kb_used=None, used_pct=None,
+                       kb_free=min(int(free), limit_kb) if isinstance(free, (int, float)) else limit_kb,
+                       quota_source="limit (usage unknown)")
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------
 # 6.2 tick sections
 # ---------------------------------------------------------------------------------------------------
@@ -1266,7 +1356,10 @@ def map_sbatch_error(stderr: str) -> str | None:
     return None
 
 
-_ESTIMATE_RE = re.compile(r"^sbatch: Job (\d+) to start at (\S+) using (\d+) processors on nodes (\S+) in partition (\S+)$")
+# SLURM 26.05 (Orchard) prints a stray token after the timestamp: "to start at 2026-10-15T11:02:19 a using 2 ...";
+# 22.05 does not. The optional group absorbs it.
+_ESTIMATE_RE = re.compile(r"^sbatch: Job (\d+) to start at (\S+)(?:\s+\S+)? using (\d+) processors on nodes (\S+) "
+                          r"in partition (\S+)$")
 _ALLOC_FAIL_RE = re.compile(r"^(?:sbatch: )?(?:allocation failure|error: Batch job submission failed): (.+)$")
 _SBATCH_ERR_RE = re.compile(r"^sbatch: error: (.+)$")
 
@@ -1482,7 +1575,7 @@ __all__ = [
     "IncompleteProbe", "parse_sections", "parse_now",
     "is_sentinel", "none_if_sentinel", "parse_ts", "parse_int", "parse_float", "parse_secs", "parse_exit_code",
     "mem_to_bytes", "req_mem_bytes", "parse_tres", "gres_types_from_tres", "parse_list", "gres_spec",
-    "strip_node_state", "parse_aiot", "split_fields",
+    "strip_node_state", "parse_aiot", "split_fields", "expand_home", "parse_du", "apply_quota_limits",
     "parse_env", "parse_tz_offset", "parse_version", "parse_config", "parse_partitions", "parse_sinfo_nodes",
     "aggregate_sinfo", "parse_user", "parse_assoc", "parse_qos", "parse_sshare", "parse_balance",
     "parse_reservations", "parse_tools", "parse_cap_o", "parse_df", "df_row_for_path",

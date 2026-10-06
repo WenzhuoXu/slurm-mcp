@@ -544,7 +544,8 @@ class Service:
             out.append(QuotaRow(path=row.get("path") or row.get("mount") or "?", used_pct=row.get("used_pct"),
                                 free_gb=round(kb_free / 1024 / 1024, 1) if isinstance(kb_free, (int, float)) else None,
                                 role=row.get("role") if row.get("role") in ("home", "remote_root", "control_root", "project",
-                                                                            "group", "upload_root") else None))
+                                                                            "group", "upload_root") else None,
+                                limit_gb=row.get("quota_limit_gb")))
         return out
 
     def is_host(self, cluster: str) -> bool:
@@ -592,7 +593,7 @@ class Service:
         for name in names:
             profile = self.registry.profile(name)
             caps = self.caps_cached(name)
-            warnings: list[str] = []
+            warnings: list[str] = list(profile.notes)     # the operator's standing notes ("... wiped every two weeks")
             transport = self.registry.transport(name) if self.registry.has_transport(name) else None
             connected = bool(transport and transport.connected)
             auth_failed = bool(transport and transport.auth_failed)
@@ -856,8 +857,8 @@ class Service:
         cuda = f"CUDA {machine.cuda_version}" if machine.cuda_version else (
             f"CUDA {machine.cuda_toolkits[-1].rsplit('cuda-', 1)[-1]} toolkit (no nvcc on PATH)"
             if machine.cuda_toolkits and "cuda-" in machine.cuda_toolkits[-1] else "no nvcc")
-        disk = ", ".join(f"{q.path} {q.used_pct:.0f}% full" for q in result.quota
-                         if isinstance(q.used_pct, (int, float)) and q.used_pct >= 80) or None
+        disk = ", ".join(f"{q.path} {q.used_pct:.0f}% full" + (f" of {q.limit_gb:g} GB" if q.limit_gb else "")
+                         for q in result.quota if isinstance(q.used_pct, (int, float)) and q.used_pct >= 80) or None
         bits = [f"{cluster} ({caps.get('hostname') or profile.host}): ",
                 f"{len(rows)} GPU{'s' if len(rows) != 1 else ''}"
                 f" ({free_count} free)" if rows else "no GPUs"]
