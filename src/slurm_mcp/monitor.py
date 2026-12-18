@@ -62,6 +62,7 @@ JITTER = 0.10
 UNREACHABLE_AFTER_FAILURES = 3
 BACKOFF_MIN_S = 30.0
 BACKOFF_MAX_S = 300.0
+BACKOFF_MAX_DOUBLINGS = 16             # 2 ** 16 * BACKOFF_MIN_S is far past BACKOFF_MAX_S; keeps the power small
 CLOCK_JUMP_S = 120.0
 SUPERVISE_S = 15.0                     # section 5.2: how often the supervisor checks that every loop still runs
 STALL_GRACE_S = 120.0                  # a loop is "stalled" this long after the tick it owed
@@ -1046,7 +1047,9 @@ class Monitor:
         """Section 5.2 cadence: min_s/base_s/max_s from the ledger, +-10 % jitter; backoff after failures."""
         n = self.failures.get(cluster, 0)
         if n > 0:
-            return min(BACKOFF_MAX_S, BACKOFF_MIN_S * (2 ** (n - 1)))
+            # The exponent is capped: after 1,025 failures in a row (an unreachable cluster, about six days)
+            # ``30.0 * 2 ** 1024`` raised OverflowError on every pass of ``_loop``.
+            return min(BACKOFF_MAX_S, BACKOFF_MIN_S * (2 ** min(n - 1, BACKOFF_MAX_DOUBLINGS)))
         poll = self.service.profile(cluster).poll
         base, lo, hi = float(poll["base_s"]), float(poll["min_s"]), float(poll["max_s"])
         try:
@@ -1116,6 +1119,9 @@ class Monitor:
             except Exception as e:  # pragma: no cover - defensive: the loop must survive anything
                 log.exception("monitor %s: unexpected error: %s", cluster, e)
                 self.failures[cluster] = self.failures.get(cluster, 0) + 1
+                # Always give the event loop a turn before the next pass: an error raised before the wait above
+                # (as interval_for once did) otherwise spins here forever and no tool call is ever answered.
+                await asyncio.sleep(BACKOFF_MIN_S)
 
     async def _supervise(self) -> None:
         """Section 5.2: a loop that ends without us stopping it is a dead Monitor -- restart it and say so.
